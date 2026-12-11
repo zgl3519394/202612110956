@@ -1,0 +1,34 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_FrameInit" Id="{35d473fe-2e89-4262-a70c-b6cdedc63396}" SpecialFunc="None">
+    <Declaration><![CDATA[// 以单条 road 建立框架：s = p
+FUNCTION FC_FrameInit : ST_McFrame
+VAR_INPUT
+	nRoadId: UINT;
+	fLength: LREAL;
+	bCyclic: BOOL;
+END_VAR
+VAR
+	_stF: ST_McFrame;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[_stF.nSegCount := 1;
+_stF.bCyclic := bCyclic AND fLength > 0;
+_stF.fPeriod := fLength;
+_stF.aSeg[1].nRoadId := nRoadId;
+_stF.aSeg[1].fLength := fLength;
+_stF.aSeg[1].fOffset := 0;
+_stF.aSeg[1].fSign := 1;
+_stF.aSeg[1].fSMin := 0;
+_stF.aSeg[1].fSMax := fLength;
+_stF.fSMin := 0;
+_stF.fSMax := fLength;
+IF _stF.bCyclic THEN
+	_stF.fSMin := -GVL_Motion.cBig;
+	_stF.fSMax := GVL_Motion.cBig;
+END_IF
+FC_FrameInit := _stF;]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

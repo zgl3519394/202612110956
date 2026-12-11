@@ -1,0 +1,18 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <DUT Name="ST_McLink" Id="{491f22c6-7595-449b-9b48-3aaaeeb45e55}">
+    <Declaration><![CDATA[/// road1 与 road2 的连接（接驳/摆渡）
+TYPE ST_McLink :
+STRUCT
+	bActive: BOOL;
+	nRoad1: UINT;
+	/// TRUE: 连接点在 road1 的末端(p=L1)；FALSE: 在起点(p=0)
+	bRoad1End: BOOL;
+	nRoad2: UINT;
+	/// TRUE: 连接点在 road2 的末端(p=L2)；FALSE: 在起点(p=0)
+	bRoad2End: BOOL;
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

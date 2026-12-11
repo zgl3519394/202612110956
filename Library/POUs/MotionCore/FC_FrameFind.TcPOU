@@ -1,0 +1,29 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_FrameFind" Id="{f0f14f94-9f8d-4e2d-9128-d71c7d12ee00}" SpecialFunc="None">
+    <Declaration><![CDATA[// 返回 road 在框架中的段号，不存在返回 0
+FUNCTION FC_FrameFind : UINT
+VAR_IN_OUT CONSTANT
+	stFrame: ST_McFrame;
+END_VAR
+VAR_INPUT
+	nRoadId: UINT;
+END_VAR
+VAR
+	_k: UINT;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[FC_FrameFind := 0;
+IF nRoadId = 0 THEN
+	RETURN;
+END_IF
+FOR _k := 1 TO MIN(stFrame.nSegCount, GVL_Motion.cMaxSeg) DO
+	IF stFrame.aSeg[_k].nRoadId = nRoadId THEN
+		FC_FrameFind := _k;
+		RETURN;
+	END_IF
+END_FOR]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

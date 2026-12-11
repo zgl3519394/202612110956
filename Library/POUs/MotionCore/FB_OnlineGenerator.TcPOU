@@ -1,0 +1,930 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FB_OnlineGenerator" Id="{2eca34b3-7844-4d77-97c0-f5a420f71646}" SpecialFunc="None">
+    <Declaration><![CDATA[// V2 在线插补器（每个动子一个实例，快任务调用，由同名引脚的 FTS_NCGenerator 包装调用）
+//  - 规划与插补只在路径坐标 s 中进行，road 本地坐标只在输入/输出边界换算
+//  - 每周期在线生成：速度 = min(指令速度, 到目标的离散制动曲线, 到屏障的离散制动曲线)，受加/减速度限制
+//  - 屏障由 FB_TrafficManager 根据前后动子的规划停止点与实际位置给出
+//  - 输出经滑动平均(nWindowSize 周期)得到有限加加速度的设定值
+FUNCTION_BLOCK FB_OnlineGenerator
+VAR_IN_OUT
+	stAxis: ST_Axis;
+	stExt: ST_McAxisExt;
+END_VAR
+VAR_INPUT
+	/// 本任务周期 s
+	fCycleTime: LREAL;
+	/// 滑动平均窗口（周期数），仅在静止时生效
+	nWindowSize: UINT;
+END_VAR
+VAR
+	_bInit: BOOL;
+	_stFrame: ST_McFrame;
+	_stCmd: ST_McCmdData;
+	_stTmp: ST_McCmdData;
+	_bCmdActive: BOOL;
+	_nLatchedSeq: UDINT;
+	/// 原始规划状态（路径坐标）
+	_fS: LREAL;
+	_fV: LREAL;
+	_fVLast: LREAL;
+	_fTargetS: LREAL;
+	_fVmax: LREAL;
+	_fAcc: LREAL;
+	_fDec: LREAL;
+	_fDecEmgRatio: LREAL;
+	_nVelDirS: INT := 1;
+	_fGap: LREAL;
+	_bEmg: BOOL;
+	_bLimited: BOOL;
+	_bInVel: BOOL;
+	_bHoldOneCycle: BOOL;
+	_nConstVel: UDINT;
+	/// 滑动平均
+	_aBuf: ARRAY[0..GVL_Motion.cMaxWin - 1] OF LREAL;
+	_nBufIdx: UINT;
+	_nWin: UINT := 1;
+	_fBufSum: LREAL;
+	_nSettle: UDINT;
+	_nResum: UDINT;
+	_fSLastFilt: LREAL;
+	_fOutS: LREAL;
+	_fOutSPrev: LREAL;
+	_fOutV: LREAL;
+	_fOutVPrev: LREAL;
+	_fOutA: LREAL;
+	/// road 本地输出
+	_nOutRoad: UINT;
+	_fOutPos: LREAL;
+	_fOutSign: LREAL := 1;
+	_nRawRoad: UINT;
+	_fRawPos: LREAL;
+	_fRawSign: LREAL := 1;
+	_fLastWrittenPos: LREAL;
+	_nLastWrittenRoad: UINT;
+	_fRingTurns: LREAL;
+	_nMoveCounter: UDINT;
+	_bMoving: BOOL;
+	_dt: LREAL;
+	// 临时
+	_nSig: INT;
+	_nHint: INT;
+	_fU: LREAL;
+	_fUn: LREAL;
+	_fUCmd: LREAL;
+	_fUB: LREAL;
+	_fDB: LREAL;
+	_fFront: LREAL;
+	_fTolSelf: LREAL;
+	_fDecUse: LREAL;
+	_fLen: LREAL;
+	_nRoad: UINT;
+	_nWinReq: UINT;
+	_i: UINT;
+	_nErr: UDINT;
+	_nEnd: UDINT;
+	_nTgtRoad: UINT;
+	_fTgtPos: LREAL;
+	_fSegSignTmp: LREAL;
+	_fDS: LREAL;
+	_bNewFrame: BOOL;
+END_VAR
+VAR CONSTANT
+	cEps: LREAL := 1.0E-6;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF fCycleTime <= 0 THEN
+	RETURN;
+END_IF
+_dt := fCycleTime;
+IF GVL_Motion.stParam.fEmgRatio > 0 THEN
+	_fDecEmgRatio := MAX(1.0, GVL_Motion.stParam.fEmgRatio);
+ELSE
+	_fDecEmgRatio := MAX(1.0, UINT_TO_LREAL(GVL_MC.nMaxDecRatio));
+END_IF
+
+A_Sync();
+IF stAxis.stAxisStatus.bEnabled AND _bInit THEN
+	A_Latch();
+	A_Plan();
+END_IF
+A_Filter();
+A_Output();
+A_Publish();]]></ST>
+    </Implementation>
+    <Action Name="A_Filter" Id="{16db3cf4-392a-4fd6-a0e3-80c5e635dec6}">
+      <Implementation>
+        <ST><![CDATA[// 窗口只在静止且稳定时切换，避免设定值跳变
+_nWinReq := LIMIT(UINT#1, nWindowSize, GVL_Motion.cMaxWin);
+IF _nWinReq <> _nWin AND _fV = 0 AND _nSettle >= _nWin THEN
+	_nWin := _nWinReq;
+	M_ResetFilter(fVal := _fS);
+END_IF
+IF _fS = _fSLastFilt THEN
+	IF _nSettle < 16#FFFFFFF THEN
+		_nSettle := _nSettle + 1;
+	END_IF
+ELSE
+	_nSettle := 0;
+END_IF
+_fSLastFilt := _fS;
+
+_fBufSum := _fBufSum + _fS - _aBuf[_nBufIdx];
+_aBuf[_nBufIdx] := _fS;
+_nBufIdx := _nBufIdx + 1;
+IF _nBufIdx >= _nWin THEN
+	_nBufIdx := 0;
+END_IF
+_nResum := _nResum + 1;
+IF _nResum >= 4096 THEN
+	// 定期重新求和，消除累加舍入误差
+	_nResum := 0;
+	_fBufSum := 0;
+	FOR _i := 0 TO _nWin - 1 DO
+		_fBufSum := _fBufSum + _aBuf[_i];
+	END_FOR
+END_IF
+_fOutSPrev := _fOutS;
+IF _nSettle >= _nWin THEN
+	_fOutS := _fS;
+ELSE
+	_fOutS := _fBufSum / UINT_TO_LREAL(_nWin);
+END_IF
+_fOutVPrev := _fOutV;
+_fOutV := (_fOutS - _fOutSPrev) / _dt;
+_fOutA := (_fOutV - _fOutVPrev) / _dt;]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Latch" Id="{1bb76028-5eb3-4b92-9b2d-2534a59054ef}">
+      <Implementation>
+        <ST><![CDATA[// 序列锁读取指令邮箱：nSeqEnd = nSeqBegin 且拷贝前后未变化才接受
+_nEnd := stExt.stCmd.nSeqEnd;
+IF _nEnd <> _nLatchedSeq AND _nEnd = stExt.stCmd.nSeqBegin THEN
+	_stTmp := stExt.stCmd.stData;
+	IF stExt.stCmd.nSeqBegin = _nEnd AND stExt.stCmd.nSeqEnd = _nEnd THEN
+		_nLatchedSeq := _nEnd;
+		stExt.stStatus.nLatchedSeq := _nEnd;
+		_nErr := M_Accept(stC := _stTmp);
+		IF _nErr <> 0 THEN
+			stExt.stStatus.nErrorId := _nErr;
+			stExt.stStatus.nErrorSeq := _nEnd;
+			// 被拒绝：若正在运动，按当前减速度停下
+			_stCmd.eType := E_McCmdType.MCMD_HALT;
+			_stCmd.stLink.bActive := FALSE;
+			_fVmax := 0;
+			_bCmdActive := (_fV <> 0);
+		END_IF
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Output" Id="{5713f836-9a44-4f66-94e6-14b35431353d}">
+      <Implementation>
+        <ST><![CDATA[// 路径坐标 -> road 本地，写入与 V1 兼容的 stNcTOPLC / stAxisStatus 字段
+IF _fOutV > 0 THEN
+	_nHint := 1;
+ELSIF _fOutV < 0 THEN
+	_nHint := -1;
+ELSE
+	_nHint := 0;
+END_IF
+FC_SToRoad(stFrame := _stFrame, fS := _fOutS, nDirHint := _nHint, nRoadId => _nOutRoad, fPos => _fOutPos, fSegSign => _fOutSign);
+IF _fV > 0 THEN
+	_nHint := 1;
+ELSIF _fV < 0 THEN
+	_nHint := -1;
+ELSE
+	_nHint := 0;
+END_IF
+FC_SToRoad(stFrame := _stFrame, fS := _fS, nDirHint := _nHint, nRoadId => _nRawRoad, fPos => _fRawPos, fSegSign => _fRawSign);
+
+_fLen := 0;
+FOR _i := 1 TO MIN(_stFrame.nSegCount, GVL_Motion.cMaxSeg) DO
+	IF _stFrame.aSeg[_i].nRoadId = _nOutRoad THEN
+		_fLen := _stFrame.aSeg[_i].fLength;
+	END_IF
+END_FOR
+
+IF _nOutRoad = _nLastWrittenRoad THEN
+	stAxis.stNcTOPLC.fDealtPos := ABS(_fOutPos - _fLastWrittenPos);
+ELSE
+	stAxis.stNcTOPLC.fDealtPos := ABS(_fOutV) * _dt;
+END_IF
+IF _nOutRoad <> 0 THEN
+	stAxis.stNcTOPLC.nCuRoadID := _nOutRoad;
+END_IF
+stAxis.stNcTOPLC.fActPos := _fOutPos;
+stAxis.stNcTOPLC.fSetPos := _fOutPos;
+stAxis.stNcTOPLC.fSetVelo := _fOutSign * _fOutV;
+stAxis.stNcTOPLC.fActVelo := ABS(_fOutV);
+stAxis.stNcTOPLC.fSetAcc := _fOutSign * _fOutA;
+IF _fLen > 0 THEN
+	stAxis.stNcTOPLC.fModuloFactor := _fLen;
+END_IF
+IF _stFrame.bCyclic AND _fLen > 0 THEN
+	_fRingTurns := FC_FloorL(_fOutPos / _fLen);
+	stAxis.stNcTOPLC.nModuloSetTurns := LREAL_TO_DINT(_fRingTurns);
+	stAxis.stNcTOPLC.fModuloSetPos := MODABS(_fOutPos, _fLen);
+ELSE
+	stAxis.stNcTOPLC.fModuloSetPos := ABS(_fOutPos);
+END_IF
+IF _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_POSITION THEN
+	FC_SToRoad(stFrame := _stFrame, fS := _fTargetS, nDirHint := 0, nRoadId => _nTgtRoad, fPos => _fTgtPos, fSegSign => _fSegSignTmp);
+	stAxis.stNcTOPLC.fTargetPos := _fTgtPos;
+END_IF
+
+_bMoving := (_fV <> 0) OR (_nSettle < _nWin);
+IF _bMoving THEN
+	stAxis.stNcTOPLC.nAxisState := 6;
+	_nMoveCounter := _nMoveCounter + 1;
+ELSE
+	stAxis.stNcTOPLC.nAxisState := 2;
+	_nMoveCounter := 0;
+END_IF
+stAxis.stAxisStatus.nNcCycleCounter := _nMoveCounter;
+IF stAxis.stAxisStatus.bEnabled THEN
+	stAxis.stAxisStatus.nNcCycleCounter_WP := stAxis.stAxisStatus.nNcCycleCounter_WP + 1;
+ELSE
+	stAxis.stAxisStatus.nNcCycleCounter_WP := 0;
+END_IF
+IF _fOutSign * _fOutV > cEps THEN
+	stAxis.stAxisStatus.bPositiveDirection := TRUE;
+	stAxis.stAxisStatus.bNegativeDirection := FALSE;
+ELSIF _fOutSign * _fOutV < -cEps THEN
+	stAxis.stAxisStatus.bPositiveDirection := FALSE;
+	stAxis.stAxisStatus.bNegativeDirection := TRUE;
+END_IF
+stAxis.stAxisStatus.bAccelerating := _bMoving AND (_fOutA * _fOutV > cEps);
+stAxis.stAxisStatus.bDecelerating := _bMoving AND (_fOutA * _fOutV < -cEps);
+stAxis.stAxisStatus.bConstantVelocity := _bMoving AND NOT stAxis.stAxisStatus.bAccelerating AND NOT stAxis.stAxisStatus.bDecelerating;
+stAxis.stAxisStatus.bDiscreteMotion := _bCmdActive AND (_stCmd.eType = E_McCmdType.MCMD_POSITION OR _stCmd.eType = E_McCmdType.MCMD_HALT);
+stAxis.stAxisStatus.bContinuousMotion := _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_VELOCITY;
+stAxis.stAxisStatus.bMoving := _bMoving;
+_fLastWrittenPos := _fOutPos;
+_nLastWrittenRoad := _nOutRoad;
+
+// 完成判断
+_bInVel := FALSE;
+IF _bCmdActive THEN
+	CASE _stCmd.eType OF
+		E_McCmdType.MCMD_POSITION:
+			IF _fV = 0 AND ABS(_fTargetS - _fS) <= cEps AND _nSettle >= _nWin THEN
+				M_Done();
+			END_IF
+		E_McCmdType.MCMD_HALT, E_McCmdType.MCMD_STOP:
+			IF _fV = 0 AND _nSettle >= _nWin THEN
+				M_Done();
+			END_IF
+		E_McCmdType.MCMD_VELOCITY:
+			_bInVel := ABS(ABS(_fV) - _fVmax) < cEps AND _nConstVel >= _nWin;
+	END_CASE
+END_IF
+
+stExt.stStatus.bBusy := _bCmdActive;
+stExt.stStatus.bInVelocity := _bInVel;
+stExt.stStatus.bStandstill := NOT _bMoving;
+stExt.stStatus.bEmergency := _bEmg;
+stExt.stStatus.bBarrierLimited := _bLimited;
+stExt.stStatus.fRawS := _fS;
+stExt.stStatus.fRawV := _fV;
+stExt.stStatus.fOutS := _fOutS;
+stExt.stStatus.fOutV := _fOutV;
+stExt.stStatus.fTargetS := _fTargetS;
+stExt.stStatus.nFrameSegCount := _stFrame.nSegCount;]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Plan" Id="{b5b7a0e2-fd60-4bbc-9840-51c41201ce24}">
+      <Implementation>
+        <ST><![CDATA[_bEmg := FALSE;
+_bLimited := FALSE;
+IF _bHoldOneCycle THEN
+	// 框架刚切换：本周期屏障仍是旧框架数据，保持静止一个周期
+	_bHoldOneCycle := FALSE;
+	_fV := 0;
+	RETURN;
+END_IF
+
+_fDecUse := _fDec;
+IF _fDecUse <= 0 THEN
+	_fDecUse := stAxis.stAxisParam.stDynamicDefault.fDefaultDeceleration;
+END_IF
+IF _fDecUse <= 0 THEN
+	_fDecUse := 5000000;
+END_IF
+IF stAxis.stAxisStatus.bError OR stExt.stStatus.bTrackFault THEN
+	// 轴错误 / 跟随误差超限（交通管理器本周期给出）：以急停减速度停下，当前指令中止
+	IF _bCmdActive THEN
+		stExt.stStatus.nAbortSeq := _nLatchedSeq;
+	END_IF
+	_bCmdActive := FALSE;
+	_fDecUse := _fDecUse * _fDecEmgRatio;
+END_IF
+
+// 运动方向
+IF _fV > 0 THEN
+	_nSig := 1;
+ELSIF _fV < 0 THEN
+	_nSig := -1;
+ELSIF _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_POSITION THEN
+	IF _fTargetS - _fS > cEps THEN
+		_nSig := 1;
+	ELSIF _fTargetS - _fS < -cEps THEN
+		_nSig := -1;
+	ELSE
+		_nSig := 0;
+	END_IF
+ELSIF _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_VELOCITY THEN
+	_nSig := _nVelDirS;
+ELSE
+	_nSig := 0;
+END_IF
+
+_fU := ABS(_fV);
+_fUn := 0;
+IF _nSig <> 0 THEN
+	IF _bCmdActive AND (_stCmd.eType = E_McCmdType.MCMD_POSITION OR _stCmd.eType = E_McCmdType.MCMD_VELOCITY) THEN
+		_fUCmd := _fVmax;
+	ELSE
+		_fUCmd := 0;
+	END_IF
+	IF _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_POSITION THEN
+		_fUCmd := MIN(_fUCmd, FC_BrakeVel(fDist := INT_TO_LREAL(_nSig) * (_fTargetS - _fS), fDec := _fDecUse, fDt := _dt));
+	END_IF
+	_fUn := MAX(_fU - _fDecUse * _dt, MIN(_fUCmd, _fU + _fAcc * _dt));
+
+	// 屏障：停止点不得越过。自身前沿取原始规划位置；实际位置超前规划超过残差容差时才改用实际位置。
+	// 容差内的超前（停车时的伺服过冲、反馈噪声）已由 fMargin 覆盖；不留容差时，低速贴近屏障会因几微米的超前
+	// 被判成需要急减速（仿真：窗口 0/1 时排队每次都触发，单周期约 9 m/s2）
+	_fFront := _fS;
+	_fTolSelf := GVL_Motion.stParam.fResTol + ABS(_fOutV) * GVL_Motion.stParam.fResTolTime;
+	IF _nSig > 0 THEN
+		IF stExt.stStatus.bActValid THEN
+			_fFront := MAX(_fS, stExt.stStatus.fActS - _fTolSelf);
+		END_IF
+		_fDB := stExt.stStatus.fBarrierPos - _fFront;
+	ELSE
+		IF stExt.stStatus.bActValid THEN
+			_fFront := MIN(_fS, stExt.stStatus.fActS + _fTolSelf);
+		END_IF
+		_fDB := _fFront - stExt.stStatus.fBarrierNeg;
+	END_IF
+	_fUB := FC_BrakeVel(fDist := _fDB, fDec := _fDecUse, fDt := _dt);
+	IF _fUB < _fUn THEN
+		_bLimited := TRUE;
+		IF _fUB < _fU - _fDecUse * _dt * 1.001 THEN
+			// 屏障突变（前车急停/实际位置偏离）：允许超出指令减速度，最大 _fDecEmgRatio 倍
+			_bEmg := TRUE;
+			_fUn := MAX(_fUB, _fU - _fDecUse * _fDecEmgRatio * _dt);
+		ELSE
+			_fUn := MAX(_fUB, _fU - _fDecUse * _dt);
+		END_IF
+	END_IF
+	_fUn := MAX(_fUn, 0);
+END_IF
+
+_fVLast := _fV;
+_fV := INT_TO_LREAL(_nSig) * _fUn;
+_fS := _fS + _fV * _dt;
+IF _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_POSITION THEN
+	IF ABS(_fTargetS - _fS) < cEps AND _fUn <= _fDecUse * _dt THEN
+		_fS := _fTargetS;
+	END_IF
+END_IF
+IF _fV = _fVLast THEN
+	IF _nConstVel < 16#FFFFFFF THEN
+		_nConstVel := _nConstVel + 1;
+	END_IF
+ELSE
+	_nConstVel := 0;
+END_IF
+IF _bEmg THEN
+	stExt.stStatus.nEmgCount := stExt.stStatus.nEmgCount + 1;
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Publish" Id="{f1135455-c1a5-4d7f-99d5-342ef267ea14}">
+      <Implementation>
+        <ST><![CDATA[// 发布给交通管理器（下一周期使用）
+stExt.stShared.bV2 := TRUE;
+stExt.stShared.nGenCycle := GVL_Motion.nCoreCycle;
+stExt.stShared.bEnabled := stAxis.stAxisStatus.bEnabled AND _bInit;
+stExt.stShared.nRawRoad := _nRawRoad;
+stExt.stShared.fRawPos := _fRawPos;
+stExt.stShared.fRawVel := _fRawSign * _fV;
+stExt.stShared.nOutRoad := _nOutRoad;
+stExt.stShared.fOutPos := _fOutPos;
+stExt.stShared.fOutVel := _fOutSign * _fOutV;
+IF _fDec > 0 THEN
+	stExt.stShared.fDec := _fDec;
+ELSE
+	stExt.stShared.fDec := stAxis.stAxisParam.stDynamicDefault.fDefaultDeceleration;
+END_IF
+stExt.stShared.fDecEmg := stExt.stShared.fDec * _fDecEmgRatio;
+IF _fGap > 0 THEN
+	stExt.stShared.fGap := _fGap;
+ELSE
+	stExt.stShared.fGap := ABS(stAxis.stAxisParam.fGap);
+END_IF
+stExt.stShared.bNoCollision := _bCmdActive AND _stCmd.bNoCollision;
+stExt.stShared.stFrame := _stFrame;
+IF _bCmdActive AND _stCmd.stLink.bActive THEN
+	stExt.stShared.stLink := _stCmd.stLink;
+ELSE
+	stExt.stShared.stLink.bActive := FALSE;
+END_IF
+stExt.stShared.nHistIdx := (stExt.stShared.nHistIdx + 1) MOD GVL_Motion.cMaxLag;
+stExt.stShared.aHistRoad[stExt.stShared.nHistIdx] := _nOutRoad;
+stExt.stShared.aHistPos[stExt.stShared.nHistIdx] := _fOutPos;]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Sync" Id="{cf184949-978a-46ad-9990-02daf413f659}">
+      <Implementation>
+        <ST><![CDATA[// 去使能/未初始化：设定值跟随实际位置；使能静止时检测外部改写位置、摆渡结束后回到单 road 框架
+IF NOT stAxis.stAxisStatus.bEnabled OR NOT _bInit THEN
+	_nRoad := stAxis.stCodToNCParam.nRoadID;
+	IF _nRoad >= 1 AND _nRoad <= GVL_MC.cRoadNum THEN
+		_fLen := FC_RoadLength(stAxis := stAxis, nRoadId := _nRoad);
+		_bNewFrame := FALSE;
+		IF _stFrame.nSegCount <> 1 OR _stFrame.aSeg[1].nRoadId <> _nRoad OR _stFrame.aSeg[1].fLength <> _fLen THEN
+			_stFrame := FC_FrameInit(nRoadId := _nRoad, fLength := _fLen, bCyclic := (stAxis.stAxisParam.stRoadParam.nSysType = 3));
+			_bNewFrame := TRUE;
+		END_IF
+		IF _stFrame.bCyclic THEN
+			IF _bInit AND NOT _bNewFrame THEN
+				// 已初始化：取离上一路径坐标最近的展开值。
+				// 去使能时设定值可能已过接缝（圈数 +1）而实际位置还没过，用 圈数*环长+取模 会多出整整一圈
+				_fDS := MODABS(stAxis.stCodToNCParam.fActualPos, _fLen) - MODABS(_fS, _fLen);
+				_fDS := _fDS - _fLen * FC_FloorL(_fDS / _fLen + 0.5);
+				_fS := _fS + _fDS;
+			ELSE
+				_fS := _fRingTurns * _fLen + MODABS(stAxis.stCodToNCParam.fActualPos, _fLen);
+			END_IF
+		ELSE
+			_fS := stAxis.stCodToNCParam.fActualPos;
+		END_IF
+		_bInit := TRUE;
+	END_IF
+	_fV := 0;
+	_fVLast := 0;
+	// 窗口在第一次运动之前就生效：否则使能当周期即锁存指令时会一直以窗口 1 运行，
+	// 与邻居窗口不同，"同窗口滑动平均保持间距下界"不再成立（环形仿真中出现 3.7 mm 重叠）
+	_nWin := LIMIT(UINT#1, nWindowSize, GVL_Motion.cMaxWin);
+	M_ResetFilter(fVal := _fS);
+	// 使能后的第一个周期保持静止：交通管理器此时还把本动子当作未使能，屏障是"无限远"，下一周期才有真实屏障
+	_bHoldOneCycle := TRUE;
+	IF _bCmdActive THEN
+		stExt.stStatus.nAbortSeq := _nLatchedSeq;
+	END_IF
+	_bCmdActive := FALSE;
+	// 邮箱里还没锁存的指令（下发后、锁存前轴被去使能）：在这里丢弃并报中止。
+	// 否则它一直留在邮箱里，重新使能后的第一个周期会被 A_Latch 锁存，动子自行起动
+	_nEnd := stExt.stCmd.nSeqEnd;
+	IF _nEnd <> _nLatchedSeq AND _nEnd = stExt.stCmd.nSeqBegin THEN
+		_nLatchedSeq := _nEnd;
+		stExt.stStatus.nLatchedSeq := _nEnd;
+		stExt.stStatus.nAbortSeq := _nEnd;
+	END_IF
+	_bEmg := FALSE;
+	_bLimited := FALSE;
+	_bInVel := FALSE;
+	RETURN;
+END_IF
+
+IF NOT _bCmdActive AND _fV = 0 AND _nSettle >= _nWin THEN
+	// 外部改写位置（FTS_MCSetPosition / FTS_McHome 写 stNcTOPLC.fActPos）
+	IF ABS(stAxis.stNcTOPLC.fActPos - _fLastWrittenPos) > GVL_Motion.stParam.fExtSetEps
+	   OR (stAxis.stNcTOPLC.nCuRoadID <> _nLastWrittenRoad AND stAxis.stNcTOPLC.nCuRoadID <> 0) THEN
+		_nRoad := stAxis.stNcTOPLC.nCuRoadID;
+		IF _nRoad < 1 OR _nRoad > GVL_MC.cRoadNum THEN
+			_nRoad := stAxis.stCodToNCParam.nRoadID;
+		END_IF
+		IF _nRoad >= 1 AND _nRoad <= GVL_MC.cRoadNum THEN
+			_fLen := FC_RoadLength(stAxis := stAxis, nRoadId := _nRoad);
+			_stFrame := FC_FrameInit(nRoadId := _nRoad, fLength := _fLen, bCyclic := (stAxis.stAxisParam.stRoadParam.nSysType = 3));
+			_fS := stAxis.stNcTOPLC.fActPos;
+			M_ResetFilter(fVal := _fS);
+			_bHoldOneCycle := TRUE;
+		END_IF
+	END_IF
+	// 摆渡完成后，静止时回到当前 road 的单段框架
+	IF _stFrame.nSegCount > 1 THEN
+		FC_SToRoad(stFrame := _stFrame, fS := _fS, nDirHint := 0, nRoadId => _nRoad, fPos => _fRawPos, fSegSign => _fSegSignTmp);
+		_fLen := FC_RoadLength(stAxis := stAxis, nRoadId := _nRoad);
+		_stFrame := FC_FrameInit(nRoadId := _nRoad, fLength := _fLen, bCyclic := FALSE);
+		_fS := _fRawPos;
+		M_ResetFilter(fVal := _fS);
+		_bHoldOneCycle := TRUE;
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <Method Name="M_Accept" Id="{77af0e8c-6a3d-41ec-9bac-3f416a7692d8}">
+      <Declaration><![CDATA[// 校验并接受新指令，返回错误码（0 = 接受）
+METHOD M_Accept : UDINT
+VAR_INPUT
+	stC: ST_McCmdData;
+END_VAR
+VAR
+	_fAccC: LREAL;
+	_fDecC: LREAL;
+	_fVelC: LREAL;
+	_stReq: ST_McFrame;
+	_nCurRoad: UINT;
+	_fCurPos: LREAL;
+	_fSign: LREAL;
+	_fL1: LREAL;
+	_fL2: LREAL;
+	_fSNew: LREAL;
+	_bStill: BOOL;
+	_fCur: LREAL;
+	_fTgt: LREAL;
+	_fD: LREAL;
+	_fP: LREAL;
+	_nTgt: UINT;
+	_bPrevPos: BOOL;
+	_nE: UDINT;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[M_Accept := 0;
+_fAccC := ABS(stC.fAcc);
+IF _fAccC = 0 THEN
+	_fAccC := stAxis.stAxisParam.stDynamicDefault.fDefaultAccelaration;
+END_IF
+IF stAxis.stAxisParam.stDynamicDefault.fMaxAccelaration > 0 THEN
+	_fAccC := MIN(_fAccC, stAxis.stAxisParam.stDynamicDefault.fMaxAccelaration);
+END_IF
+_fDecC := ABS(stC.fDec);
+IF _fDecC = 0 THEN
+	_fDecC := stAxis.stAxisParam.stDynamicDefault.fDefaultDeceleration;
+END_IF
+IF stAxis.stAxisParam.stDynamicDefault.fMaxDeceleration > 0 THEN
+	_fDecC := MIN(_fDecC, stAxis.stAxisParam.stDynamicDefault.fMaxDeceleration);
+END_IF
+_fVelC := ABS(stC.fVelocity);
+IF stAxis.stAxisParam.stDynamicDefault.fMaxVelocity > 0 THEN
+	_fVelC := MIN(_fVelC, stAxis.stAxisParam.stDynamicDefault.fMaxVelocity);
+END_IF
+IF _fAccC <= 0 OR _fDecC <= 0 THEN
+	M_Accept := GVL_Motion.cErrParam;
+	RETURN;
+END_IF
+// Stop 执行期间只接受 Stop（PLCopen：Stopping 状态不可被打断）
+IF stAxis.stAxisStatus.bStopping AND stC.eType <> E_McCmdType.MCMD_STOP THEN
+	M_Accept := GVL_Motion.cErrNotReady;
+	RETURN;
+END_IF
+_bStill := (_fV = 0) AND (_nSettle >= _nWin);
+_bPrevPos := _bCmdActive AND _stCmd.eType = E_McCmdType.MCMD_POSITION;
+FC_SToRoad(stFrame := _stFrame, fS := _fS, nDirHint := 0, nRoadId => _nCurRoad, fPos => _fCurPos, fSegSign => _fSign);
+IF NOT _bStill AND _nRawRoad <> 0 THEN
+	// 运动中恰好在两段交界处时，以上周期输出时按运动方向选定的 road 为准（与 M_SwitchFrame 的换算一致）
+	_nCurRoad := _nRawRoad;
+	_fCurPos := _fRawPos;
+	_fSign := _fRawSign;
+END_IF
+
+CASE stC.eType OF
+	E_McCmdType.MCMD_POSITION:
+		IF _fVelC <= 0 THEN
+			M_Accept := GVL_Motion.cErrVelocityZero;
+			RETURN;
+		END_IF
+		IF stC.stLink.bActive THEN
+			// 接驳/摆渡：road1 + road2
+			_fL1 := FC_RoadLength(stAxis := stAxis, nRoadId := stC.stLink.nRoad1);
+			_fL2 := FC_RoadLength(stAxis := stAxis, nRoadId := stC.stLink.nRoad2);
+			IF _fL1 <= 0 OR _fL2 <= 0 THEN
+				M_Accept := GVL_Motion.cErrRoad;
+				RETURN;
+			END_IF
+			_stReq := FC_FrameInit(nRoadId := stC.stLink.nRoad1, fLength := _fL1, bCyclic := FALSE);
+			IF NOT FC_FrameAttach(stFrame := _stReq, nAtRoad := stC.stLink.nRoad1, bAtRoadEnd := stC.stLink.bRoad1End,
+			                         nNewRoad := stC.stLink.nRoad2, fNewLength := _fL2, bNewRoadEnd := stC.stLink.bRoad2End) THEN
+				M_Accept := GVL_Motion.cErrFrame;
+				RETURN;
+			END_IF
+			IF FC_FrameFind(stFrame := _stReq, nRoadId := _nCurRoad) = 0 THEN
+				M_Accept := GVL_Motion.cErrRoad;     // 当前不在 road1/road2 上
+				RETURN;
+			END_IF
+			_nTgt := stC.nTargetRoad;
+			IF _nTgt = 0 THEN
+				_nTgt := stC.stLink.nRoad2;
+			END_IF
+		ELSE
+			_nTgt := stC.nTargetRoad;
+			IF _nTgt = 0 THEN
+				_nTgt := _nCurRoad;
+			END_IF
+			IF FC_FrameFind(stFrame := _stFrame, nRoadId := _nTgt) <> 0 THEN
+				_stReq := _stFrame;
+			ELSIF _nTgt <> _nCurRoad THEN
+				// 跨路段：在全局拓扑表上寻路，以当前 road 为第一段建立本条指令的运动坐标系
+				IF _stFrame.bCyclic THEN
+					M_Accept := GVL_Motion.cErrRoad;  // 环形 road 自成一体，不与其它 road 拼接
+					RETURN;
+				END_IF
+				_nE := FC_TopoBuildFrame(stAxis := stAxis, stFrame := _stReq, nFrom := _nCurRoad, nTo := _nTgt);
+				IF _nE <> 0 THEN
+					M_Accept := _nE;
+					RETURN;
+				END_IF
+			ELSE
+				_fL1 := FC_RoadLength(stAxis := stAxis, nRoadId := _nTgt);
+				IF _fL1 <= 0 THEN
+					M_Accept := GVL_Motion.cErrRoad;
+					RETURN;
+				END_IF
+				_stReq := FC_FrameInit(nRoadId := _nTgt, fLength := _fL1, bCyclic := (stAxis.stAxisParam.stRoadParam.nSysType = 3));
+			END_IF
+		END_IF
+		IF NOT M_SwitchFrame(stReq := _stReq, bStill := _bStill) THEN
+			M_Accept := GVL_Motion.cErrFrame;
+			RETURN;
+		END_IF
+		FC_SToRoad(stFrame := _stFrame, fS := _fS, nDirHint := 0, nRoadId => _nCurRoad, fPos => _fCurPos, fSegSign => _fSign);
+
+		IF stC.bRelative THEN
+			// Additive：叠加在上一条位置指令的目标上；否则相对当前位置
+			IF _bPrevPos THEN
+				_fTargetS := _fTargetS + stC.fDistance * _fSign;
+			ELSE
+				_fTargetS := _fS + stC.fDistance * _fSign;
+			END_IF
+		ELSIF _stFrame.bCyclic AND stC.bModulo THEN
+			_fP := _stFrame.fPeriod;
+			_fCur := MODABS(_fS, _fP);
+			_fTgt := MODABS(stC.fTargetPos, _fP);
+			IF stC.nDirection >= 0 THEN
+				_fD := MODABS(_fTgt - _fCur, _fP);
+			ELSE
+				_fD := -MODABS(_fCur - _fTgt, _fP);
+			END_IF
+			IF ABS(_fD) <= 1.0 THEN
+				_fD := 0;
+			END_IF
+			// 已在要求的方向上运动且停不到目标之前：多走一圈（PLCopen MC_MoveModulo 语义），不反向倒回
+			IF stC.nDirection >= 0 AND _fV > 0 THEN
+				IF _fD < FC_StopDist(fVel := _fV, fDec := _fDecC, fDt := _dt) THEN
+					_fD := _fD + _fP;
+				END_IF
+			ELSIF stC.nDirection < 0 AND _fV < 0 THEN
+				IF -_fD < FC_StopDist(fVel := -_fV, fDec := _fDecC, fDt := _dt) THEN
+					_fD := _fD - _fP;
+				END_IF
+			END_IF
+			_fTargetS := _fS + _fD;
+		ELSIF _stFrame.bCyclic THEN
+			_fTargetS := stC.fTargetPos;    // 环形绝对位置：展开坐标（与 V1 一致）
+		ELSE
+			IF NOT FC_RoadToS(stFrame := _stFrame, nRoadId := _nTgt, fPos := stC.fTargetPos, fRefS := _fS, fS => _fSNew) THEN
+				M_Accept := GVL_Motion.cErrTarget;
+				RETURN;
+			END_IF
+			_fTargetS := _fSNew;
+		END_IF
+		IF NOT _stFrame.bCyclic AND GVL_Motion.stParam.bLimitRoadEnds THEN
+			IF _fTargetS < _stFrame.fSMin + GVL_Motion.stParam.fRoadEndMargin - 1.0
+			   OR _fTargetS > _stFrame.fSMax - GVL_Motion.stParam.fRoadEndMargin + 1.0 THEN
+				M_Accept := GVL_Motion.cErrTarget;
+				RETURN;
+			END_IF
+		END_IF
+		_fVmax := _fVelC;
+
+	E_McCmdType.MCMD_VELOCITY:
+		IF _fVelC <= 0 THEN
+			M_Accept := GVL_Motion.cErrVelocityZero;
+			RETURN;
+		END_IF
+		// road 本地方向 -> 路径方向
+		IF stC.nDirection >= 0 THEN
+			_nVelDirS := 1;
+		ELSE
+			_nVelDirS := -1;
+		END_IF
+		IF _fSign < 0 THEN
+			_nVelDirS := -_nVelDirS;
+		END_IF
+		_fVmax := _fVelC;
+
+	E_McCmdType.MCMD_HALT, E_McCmdType.MCMD_STOP:
+		_fVmax := 0;
+ELSE
+	M_Accept := GVL_Motion.cErrParam;
+	RETURN;
+END_CASE
+
+_fAcc := _fAccC;
+_fDec := _fDecC;
+_fGap := ABS(stC.fGap);
+IF _fGap = 0 THEN
+	_fGap := ABS(stAxis.stAxisParam.fGap);
+END_IF
+_stCmd := stC;
+_bCmdActive := TRUE;
+stExt.stStatus.eActiveType := stC.eType;
+stExt.stStatus.fTargetS := _fTargetS;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="M_Done" Id="{51f467d1-8c4e-4cd7-bf58-c1ddfc5f6779}">
+      <Declaration><![CDATA[METHOD M_Done
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[stExt.stStatus.nDoneSeq := _nLatchedSeq;
+_bCmdActive := FALSE;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="M_Rebase" Id="{e83b6d24-1f57-4a09-b2c6-94a7d05e3b15}">
+      <Declaration><![CDATA[// 运动坐标系切换时的坐标换算：所有以路径坐标表示的状态 s' = fC + fSigma * s（fSigma = +1 或 -1）。
+// 本周期的屏障和实际位置是交通管理器按旧坐标系给的，也一并换算，下一周期起它按新坐标系给出
+METHOD M_Rebase
+VAR_INPUT
+	fC: LREAL;
+	fSigma: LREAL;
+END_VAR
+VAR
+	_k: UINT;
+	_fTmp: LREAL;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[_fS := fC + fSigma * _fS;
+_fV := fSigma * _fV;
+_fVLast := fSigma * _fVLast;
+_fTargetS := fC + fSigma * _fTargetS;
+FOR _k := 0 TO GVL_Motion.cMaxWin - 1 DO
+	_aBuf[_k] := fC + fSigma * _aBuf[_k];
+END_FOR
+_fBufSum := 0;
+FOR _k := 0 TO _nWin - 1 DO
+	_fBufSum := _fBufSum + _aBuf[_k];
+END_FOR
+_nResum := 0;
+_fSLastFilt := fC + fSigma * _fSLastFilt;
+_fOutS := fC + fSigma * _fOutS;
+_fOutSPrev := fC + fSigma * _fOutSPrev;
+_fOutV := fSigma * _fOutV;
+_fOutVPrev := fSigma * _fOutVPrev;
+_fOutA := fSigma * _fOutA;
+stExt.stStatus.fActS := fC + fSigma * stExt.stStatus.fActS;
+IF fSigma >= 0 THEN
+	stExt.stStatus.fBarrierPos := fC + stExt.stStatus.fBarrierPos;
+	stExt.stStatus.fBarrierNeg := fC + stExt.stStatus.fBarrierNeg;
+ELSE
+	// 方向翻转：原来的反向屏障变成正向屏障
+	_nVelDirS := -_nVelDirS;
+	_fTmp := stExt.stStatus.fBarrierPos;
+	stExt.stStatus.fBarrierPos := fC - stExt.stStatus.fBarrierNeg;
+	stExt.stStatus.fBarrierNeg := fC - _fTmp;
+END_IF]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="M_ResetFilter" Id="{273ebfab-d991-458d-8f48-c21b95f66cea}">
+      <Declaration><![CDATA[METHOD M_ResetFilter
+VAR_INPUT
+	fVal: LREAL;
+END_VAR
+VAR
+	_k: UINT;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[FOR _k := 0 TO GVL_Motion.cMaxWin - 1 DO
+	_aBuf[_k] := fVal;
+END_FOR
+_fBufSum := fVal * UINT_TO_LREAL(_nWin);
+_nBufIdx := 0;
+_fOutS := fVal;
+_fOutSPrev := fVal;
+_fOutV := 0;
+_fOutVPrev := 0;
+_fOutA := 0;
+_fSLastFilt := fVal;
+_nSettle := _nWin;]]></ST>
+      </Implementation>
+    </Method>
+    <Method Name="M_SwitchFrame" Id="{759eba82-72e5-40e8-8515-3c182e7799ff}">
+      <Declaration><![CDATA[// 新指令需要的框架 stReq：
+//  1) 当前框架已包含所需 road -> 沿用
+//  2) stReq 是当前框架的一致扩展（摆渡起步）-> 直接切换，状态不变
+//  3) 静止 -> 按 road 本地位置重建状态
+//  4) 运动中 -> 当前所在 road 在新框架内时，全部规划状态做一次坐标换算（M_Rebase）
+//  否则拒绝
+METHOD M_SwitchFrame : BOOL
+VAR_INPUT
+	stReq: ST_McFrame;
+	bStill: BOOL;
+END_VAR
+VAR
+	_nR: UINT;
+	_fP: LREAL;
+	_fSg: LREAL;
+	_fSNew: LREAL;
+	_kNew: UINT;
+	_fSigma: LREAL;
+	_fC: LREAL;
+END_VAR
+]]></Declaration>
+      <Implementation>
+        <ST><![CDATA[M_SwitchFrame := FALSE;
+IF FC_FrameHasRoads(stFrame := _stFrame, stReq := stReq) THEN
+	M_SwitchFrame := TRUE;
+	RETURN;
+END_IF
+IF FC_FrameCovers(stBig := stReq, stSmall := _stFrame) THEN
+	_stFrame := stReq;
+	M_SwitchFrame := TRUE;
+	RETURN;
+END_IF
+IF bStill THEN
+	FC_SToRoad(stFrame := _stFrame, fS := _fS, nDirHint := 0, nRoadId => _nR, fPos => _fP, fSegSign => _fSg);
+	IF FC_RoadToS(stFrame := stReq, nRoadId := _nR, fPos := _fP, fRefS := _fP, fS => _fSNew) THEN
+		_stFrame := stReq;
+		_fS := _fSNew;
+		_fV := 0;
+		M_ResetFilter(fVal := _fS);
+		_bHoldOneCycle := TRUE;
+		M_SwitchFrame := TRUE;
+	END_IF
+	RETURN;
+END_IF
+// 4) 运动中换坐标系：新旧坐标系都是一维的，只差一个平移和方向，s' = _fC + _fSigma * s。
+//    把全部规划状态换算一次，位置和速度保持连续，不需要停下
+IF _stFrame.bCyclic OR stReq.bCyclic THEN
+	RETURN;
+END_IF
+_kNew := FC_FrameFind(stFrame := stReq, nRoadId := _nRawRoad);
+IF _kNew = 0 THEN
+	RETURN;
+END_IF
+_fSigma := stReq.aSeg[_kNew].fSign * _fRawSign;
+_fC := stReq.aSeg[_kNew].fOffset + stReq.aSeg[_kNew].fSign * _fRawPos - _fSigma * _fS;
+IF _nOutRoad <> _nRawRoad THEN
+	// 滤波后的输出还在上一段 road 上：新坐标系必须也包含那一段，且换算结果一致
+	_kNew := FC_FrameFind(stFrame := stReq, nRoadId := _nOutRoad);
+	IF _kNew = 0 THEN
+		RETURN;
+	END_IF
+	IF ABS(stReq.aSeg[_kNew].fOffset + stReq.aSeg[_kNew].fSign * _fOutPos - (_fC + _fSigma * _fOutS)) > 1.0E-3 THEN
+		RETURN;
+	END_IF
+END_IF
+M_Rebase(fC := _fC, fSigma := _fSigma);
+_stFrame := stReq;
+M_SwitchFrame := TRUE;]]></ST>
+      </Implementation>
+    </Method>
+    <LineIds Name="FB_OnlineGenerator">
+      <LineId Id="3" Count="16" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Filter">
+      <LineId Id="2" Count="37" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Latch">
+      <LineId Id="2" Count="17" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Output">
+      <LineId Id="2" Count="109" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Plan">
+      <LineId Id="2" Count="103" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Publish">
+      <LineId Id="2" Count="29" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.A_Sync">
+      <LineId Id="2" Count="67" />
+      <LineId Id="1" Count="0" />
+      <LineId Id="71" Count="7" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.M_Accept">
+      <LineId Id="3" Count="178" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.M_Done">
+      <LineId Id="3" Count="0" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.M_Rebase">
+      <LineId Id="3" Count="27" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.M_ResetFilter">
+      <LineId Id="3" Count="10" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_OnlineGenerator.M_SwitchFrame">
+      <LineId Id="3" Count="44" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+  </POU>
+</TcPlcObject>

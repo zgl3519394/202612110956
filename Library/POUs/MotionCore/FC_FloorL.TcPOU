@@ -1,0 +1,20 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_FloorL" Id="{2cb96181-dbbb-499a-a320-c0ccb0c3f68d}" SpecialFunc="None">
+    <Declaration><![CDATA[FUNCTION FC_FloorL : LREAL
+VAR_INPUT
+	fX: LREAL;
+END_VAR
+VAR
+	_fT: LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[_fT := LTRUNC(fX);
+IF fX < 0 AND _fT <> fX THEN
+	_fT := _fT - 1;
+END_IF
+FC_FloorL := _fT;]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

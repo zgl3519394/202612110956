@@ -1,0 +1,21 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <DUT Name="E_McCmdType" Id="{7f6c9331-46f4-48cf-93e8-b4082b6f6693}">
+    <Declaration><![CDATA[{attribute 'qualified_only' := ''}
+{attribute 'strict' := ''}
+TYPE E_McCmdType :
+(
+	MCMD_NONE := 0,
+	/// 位置指令（绝对/相对/取模/摆渡）
+	MCMD_POSITION := 1,
+	/// 速度指令（MoveVelocity / Jog）
+	MCMD_VELOCITY := 2,
+	/// Halt：按给定减速度停下
+	MCMD_HALT := 3,
+	/// Stop：按给定减速度停下（轴进入 Stopping，由慢任务 FB 管理 bStopping）
+	MCMD_STOP := 4
+);
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

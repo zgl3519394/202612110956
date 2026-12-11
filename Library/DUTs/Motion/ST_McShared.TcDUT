@@ -1,0 +1,31 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <DUT Name="ST_McShared" Id="{f416f86a-719f-4c3f-b8d3-792fcb0f2bd1}">
+    <Declaration><![CDATA[/// 快任务内部：插补器发布给交通管理器的本周期数据
+TYPE ST_McShared :
+STRUCT
+	bV2: BOOL;
+	/// 插补器最近一次运行时的 GVL_Motion.nCoreCycle（交通管理器据此判断该轴上一周期是否被调用）
+	nGenCycle: UDINT;
+	bEnabled: BOOL;
+	nRawRoad: UINT;
+	fRawPos: LREAL;
+	/// road 本地方向的速度
+	fRawVel: LREAL;
+	nOutRoad: UINT;
+	fOutPos: LREAL;
+	fOutVel: LREAL;
+	fDec: LREAL;
+	fDecEmg: LREAL;
+	fGap: LREAL;
+	bNoCollision: BOOL;
+	stFrame: ST_McFrame;
+	stLink: ST_McLink;
+	nHistIdx: UINT;
+	aHistRoad: ARRAY[0..GVL_Motion.cMaxLag - 1] OF UINT;
+	aHistPos: ARRAY[0..GVL_Motion.cMaxLag - 1] OF LREAL;
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

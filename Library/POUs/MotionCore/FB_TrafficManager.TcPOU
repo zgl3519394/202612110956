@@ -1,0 +1,1026 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FB_TrafficManager" Id="{74c10bed-a9f6-4f60-b626-3486e8a8ee82}" SpecialFunc="None">
+    <Declaration><![CDATA[// V2 交通管理器（单实例 GVL_MotionRt.fbManager，快任务；每周期由第一个被调用的 FTS_NCGenerator 触发一次，先于所有插补）
+//  各轴通过 GVL_Motion.apAxis[轴号] 访问（FTS_NCGenerator 每次调用时登记），所有下标都是轴号 nAxisId
+//  1. 对每个动子的实际位置 stCodToNCParam.fActualPos 做 alpha-beta 观测（位置/速度）
+//     - 重复的旧反馈值（未超过 stParam.fFbStaleTime）只预测不校正
+//     - 反馈丢失（nRoadID 无效）的动子继续作为障碍（不从列表删除）：
+//       宽限 stParam.fLostGraceTime 内按其自身规划推算位置（邻居也按其规划处理），
+//       到期时投影到最早可能的停止点（推算状态 + 急停距离）并冻结；
+//       只有重新出现或 bClearLost 上升沿（人工确认已移走）才解除
+//  2. 按实际位置维护每条 road 上的有序列表（取代 V1 的前后置链表，单写者=快任务）
+//  3. 对每个 V2 动子，在其路径坐标（含生效的接驳连接）中找前/后最近的动子，计算屏障：
+//       规划停止点 S_plan（平滑、无手风琴）
+//       实际停止点 S_act（实际位置 + 实际速度）
+//       残差 r = 期望实际位置(输出延迟 fLagTime) - 观测实际位置；r 超容差时逐步以 S_act 为准
+//     屏障 = G - (夹具半长 + 夹具半长 + gap + margin [+ 硬阻挡预留])
+//  4. 跟随误差超过 stParam.fTrackErrLimit 时置 stStatus.bTrackFault，插补器急停并中止指令（规划不得远离卡住的动子）
+//  5. 诊断：跟随误差、反馈间隔、丢失时间，fMargin 是否覆盖残差容差（GVL_Motion.bMarginLow），
+//     环形 road 是否过满（GVL_Motion.fRingFreeFlowVel / bRingPacked）
+FUNCTION_BLOCK FB_TrafficManager
+VAR_INPUT
+	fCycleTime: LREAL;
+	/// 滑动平均窗口请求值（所有动子统一；只在全部使能动子静止时生效，见 GVL_Motion.nWinActive / bWindowPending）
+	nWindowSize: UINT;
+	/// 上升沿：人工确认反馈丢失的动子已不在轨道上，清除其占用
+	bClearLost: BOOL;
+	/// 要清除的轴号；0 = 清除所有丢失的动子
+	nClearLostId: UINT;
+	/// 上升沿：清除诊断最大值
+	bResetDiag: BOOL;
+END_VAR
+VAR_OUTPUT
+	/// 当前反馈丢失、仍作为障碍保留的动子数量
+	nLostCount: UINT;
+END_VAR
+VAR
+	/// 本周期有有效实际位置
+	_aPresent: ARRAY[1..GVL_MC.MAX_MOVER] OF BOOL;
+	/// 在列表中（有效 或 反馈丢失但保留）
+	_aTracked: ARRAY[1..GVL_MC.MAX_MOVER] OF BOOL;
+	_aObsInit: ARRAY[1..GVL_MC.MAX_MOVER] OF BOOL;
+	_aObsRoad: ARRAY[1..GVL_MC.MAX_MOVER] OF UINT;
+	/// 观测实际位置（road 本地；环形取模）；反馈丢失时冻结为最后可信值
+	_aObsX: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 观测实际速度（road 本地方向）
+	_aObsV: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 反馈丢失
+	_aLost: ARRAY[1..GVL_MC.MAX_MOVER] OF BOOL;
+	_aLostTime: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 反馈丢失且宽限已到期：位置已投影到最早可能停止点并冻结
+	_aLostProj: ARRAY[1..GVL_MC.MAX_MOVER] OF BOOL;
+	/// 上次收到的原始实际位置值
+	_aLastRaw: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 距上次被观测器接受为新采样的时间 s
+	_aFbAge: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 距上次数值变化的时间 s
+	_aChgAge: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	/// 故障权重 [动子, 0=作为前车/1=作为后车]
+	_aW: ARRAY[1..GVL_MC.MAX_MOVER, 0..1] OF LREAL;
+	_aWNew: ARRAY[1..GVL_MC.MAX_MOVER, 0..1] OF LREAL;
+	_aList: ARRAY[1..GVL_MC.cRoadNum, 1..GVL_MC.MAX_MOVER] OF UINT;
+	_aCount: ARRAY[1..GVL_MC.cRoadNum] OF UINT;
+	_aRank: ARRAY[1..GVL_MC.MAX_MOVER] OF UINT;
+	_aListRoad: ARRAY[1..GVL_MC.MAX_MOVER] OF UINT;
+	_aLagF: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	_aLink: ARRAY[1..GVL_Motion.cMaxLink] OF ST_McLink;
+	_nLinks: UINT;
+	_dt: LREAL;
+	_n: UINT;
+	_fAlpha: LREAL;
+	_fBeta: LREAL;
+	_fEmgRatio: LREAL;
+	_fbClearTrig: R_TRIG;
+	_fbDiagTrig: R_TRIG;
+	_bClear: BOOL;
+	_bDiagReset: BOOL;
+	_fVelMax: LREAL;
+	// 当前处理的动子 / 邻居（动作间传参）
+	_i: UINT;
+	_j: UINT;
+	_fSig: LREAL;
+	_stNF: ST_McFrame;
+	_fActSi: LREAL;
+	_fSJ: LREAL;
+	_fG: LREAL;
+	_bFault: BOOL;
+	_refSh: REFERENCE TO ST_McShared;
+	_refSt: REFERENCE TO ST_McStatus;
+	_refShJ: REFERENCE TO ST_McShared;
+	// 临时
+	_r: UINT;
+	_k: UINT;
+	_m: UINT;
+	_q: UINT;
+	_nR: UINT;
+	_nR2: UINT;
+	_nK: UINT;
+	_nRk: UINT;
+	_nCnt: UINT;
+	_kSeg: UINT;
+	_kNext: UINT;
+	_kJ: UINT;
+	_nIter: UINT;
+	_nSide: UINT;
+	_nSideIdx: UINT;
+	_nLag: UINT;
+	_nIdx: UINT;
+	_nPass: UINT;
+	_bCyc: BOOL;
+	_bDup: BOOL;
+	_bJV2: BOOL;
+	_bJLost: BOOL;
+	_bJConf: BOOL;
+	_bChg: BOOL;
+	_bNew: BOOL;
+	_fLen: LREAL;
+	_fRaw: LREAL;
+	_fMeas: LREAL;
+	_fXp: LREAL;
+	_fRes: LREAL;
+	_fTau: LREAL;
+	_fVKeep: LREAL;
+	_fKey: LREAL;
+	_fD: LREAL;
+	_fDirP: LREAL;
+	_fBound: LREAL;
+	_fB: LREAL;
+	_fDist: LREAL;
+	_fHalfI: LREAL;
+	_fHalfJ: LREAL;
+	_fVi: LREAL;
+	_fPhysGap: LREAL;
+	_fSegJ: LREAL;
+	_fVJact: LREAL;
+	_fSJraw: LREAL;
+	_fVJraw: LREAL;
+	_fDecJ: LREAL;
+	_fDecI: LREAL;
+	_fDP: LREAL;
+	_fDA: LREAL;
+	_fSPlan: LREAL;
+	_fSAct: LREAL;
+	_fSExp: LREAL;
+	_fTol: LREAL;
+	_fW: LREAL;
+	_fWf: LREAL;
+	_fTmp: LREAL;
+	_fLagNow: LREAL;
+	_fRel: LREAL;
+	_fS0: LREAL;
+	_fV0: LREAL;
+	_fStop: LREAL;
+	_fTrkMax: LREAL;
+	_fFbIntMax: LREAL;
+	_k1: UINT;
+	_k2: UINT;
+	_nIdx0: UINT;
+	_fDecL: LREAL;
+	_bTF: BOOL;
+	/// 实际位置不在规划路径上的持续时间
+	_aOffTime: ARRAY[1..GVL_MC.MAX_MOVER] OF LREAL;
+	_bOff: BOOL;
+	_fJoint: LREAL;
+	_bAdj: BOOL;
+	_bConn: BOOL;
+	_bKnown: BOOL;
+	_fSumD: LREAL;
+	_fVRing: LREAL;
+	_fRingVff: LREAL;
+	/// 满环诊断（锁存到 bResetDiag）
+	_bRingPacked: BOOL;
+	_bWinInit: BOOL;
+	_bAllStill: BOOL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF fCycleTime <= 0 THEN
+	RETURN;
+END_IF
+_dt := fCycleTime;
+_n := MIN(GVL_Motion.nMaxId, GVL_MC.MAX_MOVER);
+_fAlpha := LIMIT(0.05, GVL_Motion.stParam.fObsAlpha, 1.0);
+_fBeta := _fAlpha * _fAlpha / (2.0 - _fAlpha);
+IF GVL_Motion.stParam.fEmgRatio > 0 THEN
+	_fEmgRatio := MAX(1.0, GVL_Motion.stParam.fEmgRatio);
+ELSE
+	_fEmgRatio := MAX(1.0, UINT_TO_LREAL(GVL_MC.nMaxDecRatio));
+END_IF
+_nLag := LREAL_TO_UINT(MAX(0.0, GVL_Motion.stParam.fLagTime) / _dt);
+IF _nLag > GVL_Motion.cMaxLag - 1 THEN
+	_nLag := GVL_Motion.cMaxLag - 1;
+END_IF
+_fbClearTrig(CLK := bClearLost);
+_fbDiagTrig(CLK := bResetDiag);
+_bClear := _fbClearTrig.Q;
+_bDiagReset := _fbDiagTrig.Q;
+
+// 上一周期没有被 FTS_NCGenerator 调用的轴：不再当作 V2 动子（其反馈也不再更新，A_Observe 中清除跟踪）
+FOR _q := 1 TO _n DO
+	IF GVL_Motion.aExt[_q].stShared.nGenCycle <> GVL_Motion.nCoreCycle THEN
+		GVL_Motion.aExt[_q].stShared.bV2 := FALSE;
+		GVL_Motion.aExt[_q].stShared.bEnabled := FALSE;
+	END_IF
+END_FOR
+
+// 滑动平均窗口：所有动子必须相同。修改只在全部使能动子静止时统一生效
+IF NOT _bWinInit THEN
+	GVL_Motion.nWinActive := nWindowSize;
+	_bWinInit := TRUE;
+END_IF
+IF nWindowSize <> GVL_Motion.nWinActive THEN
+	_bAllStill := TRUE;
+	FOR _q := 1 TO _n DO
+		IF GVL_Motion.aExt[_q].stShared.bV2 AND GVL_Motion.aExt[_q].stShared.bEnabled AND NOT GVL_Motion.aExt[_q].stStatus.bStandstill THEN
+			_bAllStill := FALSE;
+		END_IF
+	END_FOR
+	IF _bAllStill THEN
+		GVL_Motion.nWinActive := nWindowSize;
+	END_IF
+END_IF
+GVL_Motion.bWindowPending := nWindowSize <> GVL_Motion.nWinActive;
+
+A_Observe();
+A_Lists();
+A_Links();
+FOR _i := 1 TO _n DO
+	A_Subject();
+END_FOR
+A_FaultRelease();
+A_Diag();]]></ST>
+    </Implementation>
+    <Action Name="A_CompatPointers" Id="{69198c76-188b-4df8-bfb6-58b812a1eb18}">
+      <Implementation>
+        <ST><![CDATA[// 兼容 V1：pPremover = 同 road 上 road 正方向的下一个动子，pAftermover = 反方向
+_nR := _aObsRoad[_i];
+_nRk := _aRank[_i];
+_nCnt := _aCount[_nR];
+GVL_Motion.apAxis[_i]^.stAxisStatus.pPremover := 0;
+GVL_Motion.apAxis[_i]^.stAxisStatus.pAftermover := 0;
+IF _nRk < _nCnt THEN
+	GVL_Motion.apAxis[_i]^.stAxisStatus.pPremover := GVL_Motion.apAxis[_aList[_nR, _nRk + 1]];
+ELSIF _refSh.stFrame.bCyclic AND _nCnt > 1 THEN
+	GVL_Motion.apAxis[_i]^.stAxisStatus.pPremover := GVL_Motion.apAxis[_aList[_nR, 1]];
+END_IF
+IF _nRk > 1 THEN
+	GVL_Motion.apAxis[_i]^.stAxisStatus.pAftermover := GVL_Motion.apAxis[_aList[_nR, _nRk - 1]];
+ELSIF _refSh.stFrame.bCyclic AND _nCnt > 1 THEN
+	GVL_Motion.apAxis[_i]^.stAxisStatus.pAftermover := GVL_Motion.apAxis[_aList[_nR, _nCnt]];
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Diag" Id="{43c41540-3be3-4842-85a5-ab54243d6935}">
+      <Implementation>
+        <ST><![CDATA[// 全局诊断：丢失数量、最大跟随误差、反馈间隔、所需最小 fMargin
+// fMargin 必须覆盖：前车未被判为偏离前允许的残差（fResTol + v*fResTolTime）
+//                 + 后车自身跟随误差 + 重复反馈桥接期间的预测误差（v*fFbStaleTime）
+nLostCount := 0;
+_fTrkMax := 0;
+_fFbIntMax := 0;
+IF _bDiagReset THEN
+	_fVelMax := 0;
+END_IF
+FOR _q := 1 TO _n DO
+	IF _aLost[_q] THEN
+		nLostCount := nLostCount + 1;
+	END_IF
+	_fTrkMax := MAX(_fTrkMax, GVL_Motion.aExt[_q].stStatus.fTrackErrMax);
+	_fFbIntMax := MAX(_fFbIntMax, GVL_Motion.aExt[_q].stStatus.fFbIntervalMax);
+	IF GVL_Motion.aExt[_q].stShared.bV2 AND GVL_Motion.aExt[_q].stShared.bEnabled THEN
+		_fVelMax := MAX(_fVelMax, ABS(GVL_Motion.aExt[_q].stShared.fOutVel));
+	END_IF
+END_FOR
+GVL_Motion.nLostCount := nLostCount;
+GVL_Motion.fTrackErrMaxAll := _fTrkMax;
+GVL_Motion.fFbIntervalMaxAll := _fFbIntMax;
+GVL_Motion.fVelMaxSeen := _fVelMax;
+GVL_Motion.fMarginNeeded := GVL_Motion.stParam.fResTol + _fVelMax * GVL_Motion.stParam.fResTolTime
+                           + _fTrkMax + _fVelMax * MAX(0.0, GVL_Motion.stParam.fFbStaleTime);
+GVL_Motion.bMarginLow := GVL_Motion.stParam.fMargin < GVL_Motion.fMarginNeeded;
+
+// 满环诊断：屏障用上一周期的前车数据，匀速跟车需要间距 D + v*dt。
+// 环形 road 上若 环长 - Σ最小中心距 < 车数 * v * dt，所有动子都贴着屏障跑，扰动产生的走走停停波会一直绕环转（仿真 S3）。
+// v_ff = (环长 - Σ最小中心距) / (车数 * dt) 是该环能匀速跑的最高速度；有动子规划速度超过它即置位（锁存到 bResetDiag）
+// 注：未计入 fReserveRatio 的速度相关预留
+IF _bDiagReset THEN
+	_bRingPacked := FALSE;
+END_IF
+_fRingVff := GVL_Motion.cBig;
+FOR _r := 1 TO GVL_MC.cRoadNum DO
+	_nCnt := _aCount[_r];
+	IF _nCnt >= 2 THEN
+		_q := _aList[_r, 1];
+		_fLen := FC_RoadLength(stAxis := GVL_Motion.apAxis[_q]^, nRoadId := _r);
+		IF GVL_Motion.apAxis[_q]^.stAxisParam.stRoadParam.nSysType = 3 AND _fLen > 0 THEN
+			_fSumD := 0;
+			_fVRing := 0;
+			FOR _k := 1 TO _nCnt DO
+				_q := _aList[_r, _k];
+				IF _k < _nCnt THEN
+					_m := _aList[_r, _k + 1];
+				ELSE
+					_m := _aList[_r, 1];
+				END_IF
+				IF GVL_Motion.aExt[_q].stShared.bV2 THEN
+					_fTmp := GVL_Motion.aExt[_q].stShared.fGap;
+				ELSE
+					_fTmp := ABS(GVL_Motion.apAxis[_q]^.stAxisParam.fGap);
+				END_IF
+				_fSumD := _fSumD + 0.5 * ABS(GVL_Motion.apAxis[_q]^.stAxisParam.fClampLength) + 0.5 * ABS(GVL_Motion.apAxis[_m]^.stAxisParam.fClampLength)
+				          + _fTmp + GVL_Motion.stParam.fMargin;
+				IF GVL_Motion.aExt[_q].stShared.bV2 AND GVL_Motion.aExt[_q].stShared.bEnabled THEN
+					_fVRing := MAX(_fVRing, ABS(GVL_Motion.aExt[_q].stShared.fRawVel));
+				END_IF
+			END_FOR
+			_fTmp := MAX(0.0, _fLen - _fSumD) / (UINT_TO_LREAL(_nCnt) * _dt);
+			_fRingVff := MIN(_fRingVff, _fTmp);
+			IF _fVRing > _fTmp + 1000.0 THEN
+				_bRingPacked := TRUE;
+			END_IF
+		END_IF
+	END_IF
+END_FOR
+GVL_Motion.fRingFreeFlowVel := _fRingVff;
+GVL_Motion.bRingPacked := _bRingPacked;]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_FaultRelease" Id="{3098b38f-8934-4bee-97d6-009d89c320e5}">
+      <Implementation>
+        <ST><![CDATA[_fRel := GVL_Motion.stParam.fFaultRelease * _dt;
+FOR _q := 1 TO _n DO
+	FOR _k := 0 TO 1 DO
+		_aW[_q, _k] := MAX(_aWNew[_q, _k], MAX(0.0, _aW[_q, _k] - _fRel));
+		_aWNew[_q, _k] := 0;
+	END_FOR
+END_FOR]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_FindNeighbor" Id="{0ef33014-746c-42d2-a573-d888a04a02c0}">
+      <Implementation>
+        <ST><![CDATA[// 输入 _i, _fSig, _stNF, _fActSi；输出 _j（0=无）与 _fSJ（邻居实际位置，路径坐标；反馈丢失的邻居为最后可信位置）
+_j := 0;
+_fSJ := 0;
+_nR := _aObsRoad[_i];
+_kSeg := FC_FrameFind(stFrame := _stNF, nRoadId := _nR);
+IF _kSeg = 0 THEN
+	RETURN;
+END_IF
+_nCnt := _aCount[_nR];
+_nRk := _aRank[_i];
+IF _stNF.bCyclic THEN
+	IF _nCnt < 2 THEN
+		RETURN;
+	END_IF
+	IF _fSig > 0 THEN
+		IF _nRk >= _nCnt THEN _nK := 1; ELSE _nK := _nRk + 1; END_IF
+	ELSE
+		IF _nRk <= 1 THEN _nK := _nCnt; ELSE _nK := _nRk - 1; END_IF
+	END_IF
+	_j := _aList[_nR, _nK];
+	_fLen := _stNF.fPeriod;
+	IF _fSig > 0 THEN
+		_fD := MODABS(_aObsX[_j] - _aObsX[_i], _fLen);
+	ELSE
+		_fD := MODABS(_aObsX[_i] - _aObsX[_j], _fLen);
+	END_IF
+	_fSJ := _fActSi + _fSig * _fD;
+	RETURN;
+END_IF
+// 同一 road
+_fDirP := _fSig * _stNF.aSeg[_kSeg].fSign;
+IF _fDirP > 0 THEN
+	IF _nRk < _nCnt THEN
+		_j := _aList[_nR, _nRk + 1];
+	END_IF
+ELSE
+	IF _nRk > 1 THEN
+		_j := _aList[_nR, _nRk - 1];
+	END_IF
+END_IF
+IF _j <> 0 THEN
+	_fSJ := _stNF.aSeg[_kSeg].fOffset + _stNF.aSeg[_kSeg].fSign * _aObsX[_j];
+	RETURN;
+END_IF
+// 相邻段（经连接）
+IF _fSig > 0 THEN
+	_fBound := _stNF.aSeg[_kSeg].fSMax;
+ELSE
+	_fBound := _stNF.aSeg[_kSeg].fSMin;
+END_IF
+FOR _nIter := 1 TO GVL_Motion.cMaxSeg DO
+	_kNext := 0;
+	FOR _k := 1 TO MIN(_stNF.nSegCount, GVL_Motion.cMaxSeg) DO
+		IF _k <> _kSeg THEN
+			IF _fSig > 0 AND ABS(_stNF.aSeg[_k].fSMin - _fBound) < 1.0E-3 THEN
+				_kNext := _k;
+			ELSIF _fSig < 0 AND ABS(_stNF.aSeg[_k].fSMax - _fBound) < 1.0E-3 THEN
+				_kNext := _k;
+			END_IF
+		END_IF
+	END_FOR
+	IF _kNext = 0 THEN
+		RETURN;
+	END_IF
+	_nR2 := _stNF.aSeg[_kNext].nRoadId;
+	IF _aCount[_nR2] > 0 THEN
+		IF (_fSig > 0) = (_stNF.aSeg[_kNext].fSign > 0) THEN
+			_nK := 1;
+		ELSE
+			_nK := _aCount[_nR2];
+		END_IF
+		_j := _aList[_nR2, _nK];
+		IF _j = _i THEN
+			_j := 0;
+			RETURN;
+		END_IF
+		_fSJ := _stNF.aSeg[_kNext].fOffset + _stNF.aSeg[_kNext].fSign * _aObsX[_j];
+		RETURN;
+	END_IF
+	_kSeg := _kNext;
+	IF _fSig > 0 THEN
+		_fBound := _stNF.aSeg[_kNext].fSMax;
+	ELSE
+		_fBound := _stNF.aSeg[_kNext].fSMin;
+	END_IF
+END_FOR]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Guard" Id="{bd5fcf96-b88f-47a6-adde-b9fa9bade6f8}">
+      <Implementation>
+        <ST><![CDATA[// 输入 _i, _j, _fSig, _fSJ, _stNF；输出 _fG（邻居未来位置的保守界），_bFault
+_refShJ REF= GVL_Motion.aExt[_j].stShared;
+_bJV2 := _refShJ.bV2 AND _refShJ.bEnabled;
+_bJLost := _aLost[_j];
+_bJConf := _bJLost AND _aLostTime[_j] >= GVL_Motion.stParam.fLostGraceTime;
+IF _fSig > 0 THEN
+	_nSideIdx := 0;
+ELSE
+	_nSideIdx := 1;
+END_IF
+_kJ := FC_FrameFind(stFrame := _stNF, nRoadId := _aObsRoad[_j]);
+_fSegJ := 1;
+IF _kJ <> 0 AND NOT _stNF.bCyclic THEN
+	_fSegJ := _stNF.aSeg[_kJ].fSign;
+END_IF
+_fVJact := _fSegJ * _aObsV[_j];
+IF _bJV2 THEN
+	_fDecJ := _refShJ.fDec;
+ELSE
+	_fDecJ := GVL_Motion.apAxis[_j]^.stAxisParam.stDynamicDefault.fDefaultDeceleration;
+END_IF
+IF _fDecJ <= 0 THEN
+	_fDecJ := 5000000;
+END_IF
+_fDecI := _refSh.fDec;
+IF _fDecI <= 0 THEN
+	_fDecI := _fDecJ;
+END_IF
+
+// 规划状态（非 V2 动子：规划 = 实际）
+_fSJraw := _fSJ;
+_fVJraw := _fVJact;
+IF _bJV2 THEN
+	IF FC_RoadToS(stFrame := _stNF, nRoadId := _refShJ.nRawRoad, fPos := _refShJ.fRawPos, fRefS := _fSJ, fS => _fTmp) THEN
+		_fSJraw := _fTmp;
+		_k := FC_FrameFind(stFrame := _stNF, nRoadId := _refShJ.nRawRoad);
+		IF _stNF.bCyclic OR _k = 0 THEN
+			_fVJraw := _refShJ.fRawVel;
+		ELSE
+			_fVJraw := _stNF.aSeg[_k].fSign * _refShJ.fRawVel;
+		END_IF
+	END_IF
+END_IF
+
+// 停止点（离散一致）：远离我时假设它至少以我的减速度制动
+IF _fVJraw * _fSig > 0 THEN
+	_fDP := MAX(_fDecJ, _fDecI);
+ELSE
+	_fDP := _fDecJ;
+END_IF
+IF _fVJraw > 0 THEN
+	_fSPlan := _fSJraw + FC_StopDist(fVel := _fVJraw, fDec := _fDP, fDt := _dt);
+ELSE
+	_fSPlan := _fSJraw - FC_StopDist(fVel := -_fVJraw, fDec := _fDP, fDt := _dt);
+END_IF
+// 实际停止点；反馈丢失的邻居按最后可信状态 + 急停减速度（远离我时它最早可能停在哪里）
+IF _fVJact * _fSig > 0 THEN
+	IF _bJLost THEN
+		_fDA := MAX(_fDecJ * _fEmgRatio, _fDecI);
+	ELSE
+		_fDA := MAX(_fDecJ, _fDecI);
+	END_IF
+ELSE
+	_fDA := _fDecJ;
+END_IF
+IF _fVJact > 0 THEN
+	_fSAct := _fSJ + FC_StopDist(fVel := _fVJact, fDec := _fDA, fDt := _dt);
+ELSE
+	_fSAct := _fSJ - FC_StopDist(fVel := -_fVJact, fDec := _fDA, fDt := _dt);
+END_IF
+
+IF NOT _bJV2 THEN
+	_fG := _fSAct;
+	_bFault := _bJLost;
+	RETURN;
+END_IF
+
+IF _bJLost THEN
+	// 反馈丢失：宽限期内保持丢失前的故障权重（不释放），超时后完全以最后可信状态为准
+	IF _bJConf THEN
+		_fWf := 1.0;
+	ELSE
+		_fWf := _aW[_j, _nSideIdx];
+	END_IF
+	_aWNew[_j, _nSideIdx] := MAX(_aWNew[_j, _nSideIdx], _fWf);
+ELSE
+	// 残差：期望实际位置（fLagTime 之前的输出） - 观测实际位置；正值 = 比预期更靠近我
+	_fSExp := _fSJ;
+	_nIdx := (_refShJ.nHistIdx + GVL_Motion.cMaxLag - _nLag) MOD GVL_Motion.cMaxLag;
+	IF FC_RoadToS(stFrame := _stNF, nRoadId := _refShJ.aHistRoad[_nIdx], fPos := _refShJ.aHistPos[_nIdx], fRefS := _fSJ, fS => _fTmp) THEN
+		_fSExp := _fTmp;
+	END_IF
+	_fRes := _fSig * (_fSExp - _fSJ);
+	_fTol := GVL_Motion.stParam.fResTol + ABS(_refShJ.fOutVel) * GVL_Motion.stParam.fResTolTime;
+	_fW := LIMIT(0.0, (_fRes - _fTol) / MAX(GVL_Motion.stParam.fResTol, 1.0), 1.0);
+	_aWNew[_j, _nSideIdx] := MAX(_aWNew[_j, _nSideIdx], _fW);
+	_fWf := MAX(_fW, _aW[_j, _nSideIdx]);
+END_IF
+_bFault := _fWf > 0 OR _bJConf;
+IF _fSig > 0 THEN
+	_fG := _fSPlan - _fWf * MAX(0.0, _fSPlan - _fSAct);
+ELSE
+	_fG := _fSPlan + _fWf * MAX(0.0, _fSAct - _fSPlan);
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Links" Id="{59fe2b02-63f1-4c51-b25d-747ee067cba2}">
+      <Implementation>
+        <ST><![CDATA[// 生效的连接 = 全局拓扑表中已接通的连接 + 正在执行接驳指令的动子自带的连接（去重）。
+// 拓扑表在前：静止在 road 端部的动子也能看到相邻 road 入口处的动子
+_nLinks := 0;
+FOR _q := 1 TO MIN(GVL_Motion.nTopoCount, GVL_Motion.cMaxTopo) DO
+	IF GVL_Motion.aTopo[_q].bActive AND _nLinks < GVL_Motion.cMaxLink THEN
+		_nLinks := _nLinks + 1;
+		_aLink[_nLinks] := GVL_Motion.aTopo[_q];
+	END_IF
+END_FOR
+FOR _q := 1 TO _n DO
+	IF GVL_Motion.aExt[_q].stShared.bV2 AND GVL_Motion.aExt[_q].stShared.bEnabled AND GVL_Motion.aExt[_q].stShared.stLink.bActive THEN
+		_bDup := FALSE;
+		FOR _k := 1 TO _nLinks DO
+			IF (_aLink[_k].nRoad1 = GVL_Motion.aExt[_q].stShared.stLink.nRoad1 AND _aLink[_k].nRoad2 = GVL_Motion.aExt[_q].stShared.stLink.nRoad2)
+			   OR (_aLink[_k].nRoad1 = GVL_Motion.aExt[_q].stShared.stLink.nRoad2 AND _aLink[_k].nRoad2 = GVL_Motion.aExt[_q].stShared.stLink.nRoad1) THEN
+				_bDup := TRUE;
+			END_IF
+		END_FOR
+		IF NOT _bDup AND _nLinks < GVL_Motion.cMaxLink THEN
+			_nLinks := _nLinks + 1;
+			_aLink[_nLinks] := GVL_Motion.aExt[_q].stShared.stLink;
+		END_IF
+	END_IF
+END_FOR
+FOR _k := 1 TO GVL_Motion.cMaxLink DO
+	IF _k <= _nLinks THEN
+		GVL_Motion.aActiveLink[_k] := _aLink[_k];
+	ELSE
+		GVL_Motion.aActiveLink[_k].bActive := FALSE;
+	END_IF
+END_FOR
+GVL_Motion.nActiveLinkCount := _nLinks;]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Lists" Id="{c487fe22-c7bf-45a4-896a-1512ad833a1c}">
+      <Implementation>
+        <ST><![CDATA[// 1) 保留仍在原 road 上的动子（含反馈丢失但保留的；沿用上周期顺序，近乎有序 -> 插入排序 O(n)）
+FOR _r := 1 TO GVL_MC.cRoadNum DO
+	_m := 0;
+	FOR _k := 1 TO _aCount[_r] DO
+		_q := _aList[_r, _k];
+		IF _q >= 1 AND _q <= _n THEN
+			IF _aTracked[_q] AND _aObsRoad[_q] = _r THEN
+				_m := _m + 1;
+				_aList[_r, _m] := _q;
+			END_IF
+		END_IF
+	END_FOR
+	_aCount[_r] := _m;
+END_FOR
+// 2) 新加入的动子
+FOR _q := 1 TO _n DO
+	_aListRoad[_q] := 0;
+END_FOR
+FOR _r := 1 TO GVL_MC.cRoadNum DO
+	FOR _k := 1 TO _aCount[_r] DO
+		_aListRoad[_aList[_r, _k]] := _r;
+	END_FOR
+END_FOR
+FOR _q := 1 TO _n DO
+	IF _aTracked[_q] AND _aListRoad[_q] <> _aObsRoad[_q] THEN
+		_r := _aObsRoad[_q];
+		IF _aCount[_r] < GVL_MC.MAX_MOVER THEN
+			_aCount[_r] := _aCount[_r] + 1;
+			_aList[_r, _aCount[_r]] := _q;
+		END_IF
+	END_IF
+END_FOR
+// 3) 按观测实际位置插入排序，更新名次
+FOR _r := 1 TO GVL_MC.cRoadNum DO
+	FOR _k := 2 TO _aCount[_r] DO
+		_q := _aList[_r, _k];
+		_fKey := _aObsX[_q];
+		_m := _k;
+		WHILE _m > 1 AND_THEN _aObsX[_aList[_r, _m - 1]] > _fKey DO
+			_aList[_r, _m] := _aList[_r, _m - 1];
+			_m := _m - 1;
+		END_WHILE
+		_aList[_r, _m] := _q;
+	END_FOR
+	FOR _k := 1 TO _aCount[_r] DO
+		_aRank[_aList[_r, _k]] := _k;
+	END_FOR
+END_FOR]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Observe" Id="{a12b87ea-2e60-45d7-b554-885994b97cf5}">
+      <Implementation>
+        <ST><![CDATA[FOR _i := 1 TO _n DO
+	_refSt REF= GVL_Motion.aExt[_i].stStatus;
+	IF _bDiagReset THEN
+		_refSt.fFbIntervalMax := 0;
+		_refSt.fTrackErrMax := 0;
+		_refSt.fLostTimeMax := 0;
+		_refSt.nLostEvents := 0;
+	END_IF
+	IF GVL_Motion.apAxis[_i] = 0 OR GVL_Motion.aExt[_i].stShared.nGenCycle <> GVL_Motion.nCoreCycle THEN
+		// 该轴号没有登记，或上一周期没有被调用：不存在
+		_aPresent[_i] := FALSE;
+		_aObsInit[_i] := FALSE;
+		_aLost[_i] := FALSE;
+		_aLostProj[_i] := FALSE;
+		_aLostTime[_i] := 0;
+		_aTracked[_i] := FALSE;
+		_refSt.bLost := FALSE;
+		_refSt.fLostTime := 0;
+		CONTINUE;
+	END_IF
+	_nR := GVL_Motion.apAxis[_i]^.stCodToNCParam.nRoadID;
+	_aPresent[_i] := DWORD_TO_UDINT(GVL_Motion.apAxis[_i]^.stNcTOPLC.nAxisId) = _i AND _nR >= 1 AND _nR <= GVL_MC.cRoadNum;
+	IF DWORD_TO_UDINT(GVL_Motion.apAxis[_i]^.stNcTOPLC.nAxisId) <> _i THEN
+		// 不是动子：清除跟踪
+		_aObsInit[_i] := FALSE;
+		_aLost[_i] := FALSE;
+		_aLostProj[_i] := FALSE;
+		_aLostTime[_i] := 0;
+	ELSIF NOT _aPresent[_i] THEN
+		IF _bClear AND (nClearLostId = 0 OR nClearLostId = _i) THEN
+			// 人工确认丢失的动子已移走
+			_aObsInit[_i] := FALSE;
+			_aLost[_i] := FALSE;
+			_aLostProj[_i] := FALSE;
+			_aLostTime[_i] := 0;
+		ELSIF _aObsInit[_i] THEN
+			// 反馈丢失：继续留在列表里作为障碍
+			IF NOT _aLost[_i] THEN
+				_aLost[_i] := TRUE;
+				_aLostTime[_i] := 0;
+				_aLostProj[_i] := FALSE;
+				_refSt.nLostEvents := _refSt.nLostEvents + 1;
+			END_IF
+			_aLostTime[_i] := _aLostTime[_i] + _dt;
+			IF NOT _aLostProj[_i] THEN
+				// 宽限期内按它自己的规划推算位置（期望实际位置 = fLagTime 之前的输出），与邻居宽限期内按规划处理一致。
+				// 若仍用丢失瞬间的旧位置排序：后车按规划跟近，宽限到期后急停越过旧位置，会被排到它前面，
+				// 从而不再把它当障碍、重新起步撞上（环形仿真 S6：重叠 60 mm）
+				_fLen := FC_RoadLength(stAxis := GVL_Motion.apAxis[_i]^, nRoadId := _aObsRoad[_i]);
+				_bCyc := GVL_Motion.apAxis[_i]^.stAxisParam.stRoadParam.nSysType = 3 AND _fLen > 0;
+				_refSh REF= GVL_Motion.aExt[_i].stShared;
+				IF _refSh.bV2 AND _refSh.bEnabled THEN
+					_nIdx := (_refSh.nHistIdx + GVL_Motion.cMaxLag - _nLag) MOD GVL_Motion.cMaxLag;
+					_nIdx0 := (_nIdx + GVL_Motion.cMaxLag - 1) MOD GVL_Motion.cMaxLag;
+					IF _refSh.aHistRoad[_nIdx] = _aObsRoad[_i] THEN
+						_aObsX[_i] := _refSh.aHistPos[_nIdx];
+						IF _bCyc THEN
+							_aObsX[_i] := MODABS(_aObsX[_i], _fLen);
+						END_IF
+						IF _refSh.aHistRoad[_nIdx0] = _aObsRoad[_i] THEN
+							_aObsV[_i] := (_refSh.aHistPos[_nIdx] - _refSh.aHistPos[_nIdx0]) / _dt;
+						END_IF
+					END_IF
+					_fDecL := _refSh.fDec;
+				ELSE
+					_fDecL := GVL_Motion.apAxis[_i]^.stAxisParam.stDynamicDefault.fDefaultDeceleration;
+				END_IF
+				IF _aLostTime[_i] >= GVL_Motion.stParam.fLostGraceTime THEN
+					// 宽限到期：投影到最早可能的停止点（推算状态以急停减速度停下），此后冻结
+					IF _fDecL <= 0 THEN
+						_fDecL := 5000000;
+					END_IF
+					_fDecL := _fDecL * _fEmgRatio;
+					IF _aObsV[_i] > 0 THEN
+						_aObsX[_i] := _aObsX[_i] + FC_StopDist(fVel := _aObsV[_i], fDec := _fDecL, fDt := _dt);
+					ELSIF _aObsV[_i] < 0 THEN
+						_aObsX[_i] := _aObsX[_i] - FC_StopDist(fVel := -_aObsV[_i], fDec := _fDecL, fDt := _dt);
+					END_IF
+					IF _bCyc THEN
+						_aObsX[_i] := MODABS(_aObsX[_i], _fLen);
+					END_IF
+					_aObsV[_i] := 0;
+					_aLostProj[_i] := TRUE;
+				END_IF
+			END_IF
+		END_IF
+	ELSE
+		_fLen := FC_RoadLength(stAxis := GVL_Motion.apAxis[_i]^, nRoadId := _nR);
+		_bCyc := GVL_Motion.apAxis[_i]^.stAxisParam.stRoadParam.nSysType = 3 AND _fLen > 0;
+		_fRaw := GVL_Motion.apAxis[_i]^.stCodToNCParam.fActualPos;
+		_fMeas := _fRaw;
+		IF _bCyc THEN
+			_fMeas := MODABS(_fMeas, _fLen);
+		END_IF
+		IF NOT _aObsInit[_i] OR _aObsRoad[_i] <> _nR OR _aLost[_i] THEN
+			// 新出现 / 跨 road / 丢失后重新出现：位置重置，速度尽量延续
+			_fVKeep := 0;
+			IF _aObsInit[_i] THEN
+				IF _aObsRoad[_i] = _nR THEN
+					// 同一 road 上重新出现：取丢失期间的平均速度
+					_fD := _fMeas - _aObsX[_i];
+					IF _bCyc THEN
+						_fD := _fD - _fLen * FC_FloorL(_fD / _fLen + 0.5);
+					END_IF
+					_fVKeep := _fD / MAX(_aLostTime[_i] + _aFbAge[_i], _dt);
+					IF _aLost[_i] AND GVL_Motion.aExt[_i].stShared.bV2 AND GVL_Motion.aExt[_i].stShared.bEnabled THEN
+						// V2 动子丢失期间的位置是推算/投影值，平均速度无意义：用它自己的输出速度
+						_fVKeep := GVL_Motion.aExt[_i].stShared.fOutVel;
+					END_IF
+				ELSIF GVL_Motion.aExt[_i].stShared.bV2 THEN
+					// 跨 road：速度按该动子自身框架换算方向
+					_k1 := FC_FrameFind(stFrame := GVL_Motion.aExt[_i].stShared.stFrame, nRoadId := _aObsRoad[_i]);
+					_k2 := FC_FrameFind(stFrame := GVL_Motion.aExt[_i].stShared.stFrame, nRoadId := _nR);
+					IF _k1 <> 0 AND _k2 <> 0 THEN
+						_fVKeep := _aObsV[_i] * GVL_Motion.aExt[_i].stShared.stFrame.aSeg[_k1].fSign * GVL_Motion.aExt[_i].stShared.stFrame.aSeg[_k2].fSign;
+					END_IF
+				END_IF
+			END_IF
+			IF _aLost[_i] THEN
+				_refSt.fLostTimeMax := MAX(_refSt.fLostTimeMax, _aLostTime[_i]);
+			END_IF
+			_aLost[_i] := FALSE;
+			_aLostProj[_i] := FALSE;
+			_aLostTime[_i] := 0;
+			_aObsX[_i] := _fMeas;
+			_aObsV[_i] := _fVKeep;
+			_aObsRoad[_i] := _nR;
+			_aObsInit[_i] := TRUE;
+			_aLastRaw[_i] := _fRaw;
+			_aFbAge[_i] := 0;
+			_aChgAge[_i] := 0;
+		ELSE
+			_aFbAge[_i] := _aFbAge[_i] + _dt;
+			_aChgAge[_i] := _aChgAge[_i] + _dt;
+			_bChg := _fRaw <> _aLastRaw[_i];
+			IF _bChg THEN
+				// 诊断：运动中两次数值变化的间隔 ≈ 实际位置的更新周期
+				IF ABS(_aObsV[_i]) > GVL_Motion.stParam.fLagEstMinVel THEN
+					_refSt.fFbIntervalMax := MAX(_refSt.fFbIntervalMax, _aChgAge[_i]);
+				END_IF
+				_aChgAge[_i] := 0;
+			END_IF
+			_fXp := _aObsX[_i] + _aObsV[_i] * _dt;
+			// 新采样：数值变化，或不变已超过 fFbStaleTime（视为真实静止/堵转）。fFbStaleTime=0 时每周期都是新采样
+			_bNew := _bChg OR (_aFbAge[_i] > GVL_Motion.stParam.fFbStaleTime + 0.5 * _dt);
+			IF _bNew THEN
+				_fTau := MAX(_aFbAge[_i], _dt);
+				_fRes := _fMeas - _fXp;
+				IF _bCyc THEN
+					_fRes := _fRes - _fLen * FC_FloorL(_fRes / _fLen + 0.5);
+				END_IF
+				_aObsX[_i] := _fXp + _fAlpha * _fRes;
+				_aObsV[_i] := _aObsV[_i] + _fBeta / _fTau * _fRes;
+				_aLastRaw[_i] := _fRaw;
+				_aFbAge[_i] := 0;
+			ELSE
+				// 同一个旧值：只预测，不校正
+				_aObsX[_i] := _fXp;
+			END_IF
+			IF _bCyc THEN
+				_aObsX[_i] := MODABS(_aObsX[_i], _fLen);
+			END_IF
+		END_IF
+	END_IF
+	_aTracked[_i] := _aObsInit[_i] AND (_aPresent[_i] OR _aLost[_i]);
+	_refSt.bLost := _aLost[_i];
+	_refSt.fLostTime := _aLostTime[_i];
+	_refSt.fFbAge := _aChgAge[_i];
+END_FOR]]></ST>
+      </Implementation>
+    </Action>
+    <Action Name="A_Subject" Id="{64010161-ec78-4794-8c19-3629317bad76}">
+      <Implementation>
+        <ST><![CDATA[_refSh REF= GVL_Motion.aExt[_i].stShared;
+_refSt REF= GVL_Motion.aExt[_i].stStatus;
+IF NOT _refSh.bV2 OR NOT _refSh.bEnabled THEN
+	_refSt.fBarrierPos := GVL_Motion.cBig;
+	_refSt.fBarrierNeg := -GVL_Motion.cBig;
+	_refSt.nAheadId := 0;
+	_refSt.nBehindId := 0;
+	_refSt.fGapAhead := GVL_Motion.cBig;
+	_refSt.fGapBehind := GVL_Motion.cBig;
+	_refSt.bFaultAhead := FALSE;
+	_refSt.bFaultBehind := FALSE;
+	_refSt.bActValid := FALSE;
+	_refSt.fTrackErr := 0;
+	_refSt.bTrackFault := FALSE;
+	RETURN;
+END_IF
+IF NOT _aTracked[_i] THEN
+	// 使能中但从未得到实际位置：保持上周期屏障，不放开
+	_refSt.bActValid := FALSE;
+	_refSt.fTrackErr := 0;
+	_refSt.bTrackFault := FALSE;
+	RETURN;
+END_IF
+
+// 邻居框架 = 运动框架 + 生效连接（只扩展，不改变已有映射）
+_stNF := _refSh.stFrame;
+FOR _nPass := 1 TO 2 DO
+	FOR _k := 1 TO _nLinks DO
+		IF FC_FrameFind(stFrame := _stNF, nRoadId := _aLink[_k].nRoad1) <> 0 THEN
+			FC_FrameAttach(stFrame := _stNF, nAtRoad := _aLink[_k].nRoad1, bAtRoadEnd := _aLink[_k].bRoad1End,
+			                  nNewRoad := _aLink[_k].nRoad2, fNewLength := FC_RoadLength(stAxis := GVL_Motion.apAxis[_i]^, nRoadId := _aLink[_k].nRoad2), bNewRoadEnd := _aLink[_k].bRoad2End);
+		ELSIF FC_FrameFind(stFrame := _stNF, nRoadId := _aLink[_k].nRoad2) <> 0 THEN
+			FC_FrameAttach(stFrame := _stNF, nAtRoad := _aLink[_k].nRoad2, bAtRoadEnd := _aLink[_k].bRoad2End,
+			                  nNewRoad := _aLink[_k].nRoad1, fNewLength := FC_RoadLength(stAxis := GVL_Motion.apAxis[_i]^, nRoadId := _aLink[_k].nRoad1), bNewRoadEnd := _aLink[_k].bRoad1End);
+		END_IF
+	END_FOR
+END_FOR
+
+// 自身实际位置（路径坐标）。反馈丢失时是最后可信位置，只用于找邻居，不作为有效实际位置交给插补器
+_refSt.bActValid := FC_RoadToS(stFrame := _stNF, nRoadId := _aObsRoad[_i], fPos := _aObsX[_i], fRefS := _refSt.fRawS, fS => _fActSi);
+IF NOT _refSt.bActValid THEN
+	_fActSi := _refSt.fRawS;
+END_IF
+// 实际位置所在的 road 不在运动坐标系及其相邻 road 内：动子实际走的不是规划的那条路
+_bOff := NOT _refSt.bActValid AND NOT _aLost[_i];
+IF _bOff AND _refSt.fRawV <> 0 THEN
+	_aOffTime[_i] := _aOffTime[_i] + _dt;
+ELSE
+	_aOffTime[_i] := 0;
+END_IF
+_refSt.bOffPath := _bOff;
+IF _aLost[_i] THEN
+	_refSt.bActValid := FALSE;
+END_IF
+_refSt.fActS := _fActSi;
+_fHalfI := 0.5 * ABS(GVL_Motion.apAxis[_i]^.stAxisParam.fClampLength);
+_fVi := _refSt.fRawV;
+
+FOR _nSide := 0 TO 1 DO
+	IF _nSide = 0 THEN
+		_fSig := 1;
+	ELSE
+		_fSig := -1;
+	END_IF
+	A_FindNeighbor();
+	_fB := _fSig * GVL_Motion.cBig;
+	_bFault := FALSE;
+	_fPhysGap := GVL_Motion.cBig;
+	IF _j <> 0 THEN
+		_fHalfJ := 0.5 * ABS(GVL_Motion.apAxis[_j]^.stAxisParam.fClampLength);
+		_fPhysGap := _fSig * (_fSJ - _fActSi) - _fHalfI - _fHalfJ;
+		IF NOT _refSh.bNoCollision THEN
+			A_Guard();
+			_fDist := _fHalfI + _fHalfJ + _refSh.fGap + GVL_Motion.stParam.fMargin;
+			IF _fSig * _fVi > 0 AND GVL_Motion.stParam.fReserveRatio > 0 THEN
+				_fDist := _fDist + GVL_Motion.stParam.fReserveRatio
+				          * (FC_StopDist(fVel := ABS(_fVi), fDec := _refSh.fDecEmg, fDt := _dt) + ABS(_fVi) * GVL_Motion.stParam.fReactTime);
+			END_IF
+			_fB := _fG - _fSig * _fDist;
+		END_IF
+	END_IF
+	IF GVL_Motion.stParam.bLimitRoadEnds AND NOT _refSh.stFrame.bCyclic THEN
+		IF _fSig > 0 THEN
+			_fB := MIN(_fB, _refSh.stFrame.fSMax - GVL_Motion.stParam.fRoadEndMargin);
+		ELSE
+			_fB := MAX(_fB, _refSh.stFrame.fSMin + GVL_Motion.stParam.fRoadEndMargin);
+		END_IF
+	END_IF
+	IF _nSide = 0 THEN
+		_refSt.fBarrierPos := _fB;
+		_refSt.nAheadId := _j;
+		_refSt.fGapAhead := _fPhysGap;
+		_refSt.bFaultAhead := _bFault;
+	ELSE
+		_refSt.fBarrierNeg := _fB;
+		_refSt.nBehindId := _j;
+		_refSt.fGapBehind := _fPhysGap;
+		_refSt.bFaultBehind := _bFault;
+	END_IF
+END_FOR
+
+// 运动坐标系内部的接缝：拓扑表里有这条连接但当前未接通（摆渡 road 已离开）时，动子本体不得越过接缝，
+// 停在路段端点等待；重新接通后自动继续。拓扑表里没有登记的接缝（只由接驳指令给出）不受影响
+IF NOT _refSh.stFrame.bCyclic AND _refSh.stFrame.nSegCount > 1 THEN
+	FOR _k1 := 1 TO MIN(_refSh.stFrame.nSegCount, GVL_Motion.cMaxSeg) - 1 DO
+		FOR _k2 := _k1 + 1 TO MIN(_refSh.stFrame.nSegCount, GVL_Motion.cMaxSeg) DO
+			_bAdj := TRUE;
+			IF ABS(_refSh.stFrame.aSeg[_k1].fSMax - _refSh.stFrame.aSeg[_k2].fSMin) < 1.0E-3 THEN
+				_fJoint := _refSh.stFrame.aSeg[_k1].fSMax;
+			ELSIF ABS(_refSh.stFrame.aSeg[_k1].fSMin - _refSh.stFrame.aSeg[_k2].fSMax) < 1.0E-3 THEN
+				_fJoint := _refSh.stFrame.aSeg[_k1].fSMin;
+			ELSE
+				_bAdj := FALSE;
+			END_IF
+			IF _bAdj THEN
+				_bKnown := FALSE;
+				_bConn := FALSE;
+				FOR _k := 1 TO MIN(GVL_Motion.nTopoCount, GVL_Motion.cMaxTopo) DO
+					IF (GVL_Motion.aTopo[_k].nRoad1 = _refSh.stFrame.aSeg[_k1].nRoadId AND GVL_Motion.aTopo[_k].nRoad2 = _refSh.stFrame.aSeg[_k2].nRoadId)
+					   OR (GVL_Motion.aTopo[_k].nRoad1 = _refSh.stFrame.aSeg[_k2].nRoadId AND GVL_Motion.aTopo[_k].nRoad2 = _refSh.stFrame.aSeg[_k1].nRoadId) THEN
+						_bKnown := TRUE;
+						IF GVL_Motion.aTopo[_k].bActive THEN
+							_bConn := TRUE;
+						END_IF
+					END_IF
+				END_FOR
+				IF _bKnown AND NOT _bConn THEN
+					IF _fJoint >= _refSt.fRawS THEN
+						_refSt.fBarrierPos := MIN(_refSt.fBarrierPos, _fJoint - _fHalfI - GVL_Motion.stParam.fMargin);
+					ELSE
+						_refSt.fBarrierNeg := MAX(_refSt.fBarrierNeg, _fJoint + _fHalfI + GVL_Motion.stParam.fMargin);
+					END_IF
+				END_IF
+			END_IF
+		END_FOR
+	END_FOR
+END_IF
+
+// 自身反馈丢失超过宽限时间：按指令减速度停下（屏障放在自身规划停止点），静止后不再起动
+IF _aLost[_i] AND _aLostTime[_i] >= GVL_Motion.stParam.fLostGraceTime AND GVL_Motion.stParam.bStopLostMover THEN
+	_fS0 := _refSt.fRawS;
+	_fV0 := _refSt.fRawV;
+	IF _fV0 > 0 THEN
+		_fStop := _fS0 + FC_StopDist(fVel := _fV0, fDec := _refSh.fDec, fDt := _dt);
+	ELSIF _fV0 < 0 THEN
+		_fStop := _fS0 - FC_StopDist(fVel := -_fV0, fDec := _refSh.fDec, fDt := _dt);
+	ELSE
+		_fStop := _fS0;
+	END_IF
+	_refSt.fBarrierPos := MIN(_refSt.fBarrierPos, MAX(_fS0, _fStop));
+	_refSt.fBarrierNeg := MAX(_refSt.fBarrierNeg, MIN(_fS0, _fStop));
+END_IF
+
+A_CompatPointers();
+
+// 诊断：本动子跟随误差 |期望实际位置(输出延迟 fLagTime) - 观测实际位置|，用于整定 fMargin / fResTol
+// 规划在运动（fRawV <> 0）时也计算：低速点动顶住障碍时输出速度低于 fLagEstMinVel，否则不会触发跟随误差停止
+_refSt.fTrackErr := 0;
+IF _refSt.bActValid AND (ABS(_refSt.fOutV) > GVL_Motion.stParam.fLagEstMinVel OR _refSt.fRawV <> 0) THEN
+	_nIdx := (_refSh.nHistIdx + GVL_Motion.cMaxLag - _nLag) MOD GVL_Motion.cMaxLag;
+	IF FC_RoadToS(stFrame := _stNF, nRoadId := _refSh.aHistRoad[_nIdx], fPos := _refSh.aHistPos[_nIdx], fRefS := _fActSi, fS => _fTmp) THEN
+		_refSt.fTrackErr := ABS(_fTmp - _fActSi);
+		_refSt.fTrackErrMax := MAX(_refSt.fTrackErrMax, _refSt.fTrackErr);
+	END_IF
+END_IF
+// 跟随误差超限：插补器本周期急停并中止指令。被卡住/失控的动子规划不得继续前进——
+// 环形上规划领先实际超过半圈后最近镜像会翻转，残差变号、故障权重释放，邻居会按错误位置推进（仿真 S5）
+_bTF := (GVL_Motion.stParam.fTrackErrLimit > 0 AND _refSt.fTrackErr > GVL_Motion.stParam.fTrackErrLimit)
+        OR (_aOffTime[_i] > GVL_Motion.stParam.fLostGraceTime);
+IF _bTF AND NOT _refSt.bTrackFault THEN
+	_refSt.nTrackFaults := _refSt.nTrackFaults + 1;
+END_IF
+_refSt.bTrackFault := _bTF;
+
+// 诊断：匀速时 输出->实际 的滞后时间（用于整定 stParam.fLagTime）
+IF ABS(_refSt.fOutV) > GVL_Motion.stParam.fLagEstMinVel AND _refSt.bActValid THEN
+	_fLagNow := (_refSt.fOutS - _fActSi) / _refSt.fOutV;
+	IF _fLagNow > -0.05 AND _fLagNow < 0.2 THEN
+		_aLagF[_i] := _aLagF[_i] + 0.01 * (_fLagNow - _aLagF[_i]);
+		_refSt.fLagEstimate := _aLagF[_i];
+	END_IF
+END_IF]]></ST>
+      </Implementation>
+    </Action>
+    <LineIds Name="FB_TrafficManager">
+      <LineId Id="3" Count="53" />
+      <LineId Id="2" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_CompatPointers">
+      <LineId Id="2" Count="14" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Diag">
+      <LineId Id="2" Count="69" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_FaultRelease">
+      <LineId Id="2" Count="5" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_FindNeighbor">
+      <LineId Id="2" Count="84" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Guard">
+      <LineId Id="2" Count="102" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Links">
+      <LineId Id="2" Count="30" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Lists">
+      <LineId Id="2" Count="46" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Observe">
+      <LineId Id="2" Count="167" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+    <LineIds Name="FB_TrafficManager.A_Subject">
+      <LineId Id="2" Count="180" />
+      <LineId Id="1" Count="0" />
+    </LineIds>
+  </POU>
+</TcPlcObject>

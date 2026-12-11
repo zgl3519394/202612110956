@@ -1,0 +1,12 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_TopoClear" Id="{0b9d4e77-52a1-4c3f-8e60-7d1f3a9b2c02}" SpecialFunc="None">
+    <Declaration><![CDATA[// 清空全局拓扑表（重新读取 JSON 之前调用；所有动子应处于静止）
+FUNCTION FC_TopoClear : BOOL
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[GVL_Motion.nTopoCount := 0;
+FC_TopoClear := TRUE;]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

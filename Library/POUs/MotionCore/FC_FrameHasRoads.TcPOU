@@ -1,0 +1,27 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_FrameHasRoads" Id="{1a7b0c40-3e1d-41fe-976a-d54b7b040acb}" SpecialFunc="None">
+    <Declaration><![CDATA[// stFrame 是否包含 stReq 的全部 road（映射可以不同）
+FUNCTION FC_FrameHasRoads : BOOL
+VAR_IN_OUT CONSTANT
+	stFrame: ST_McFrame;
+	stReq: ST_McFrame;
+END_VAR
+VAR
+	_k: UINT;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[FC_FrameHasRoads := FALSE;
+IF stFrame.nSegCount = 0 OR stReq.nSegCount = 0 OR stFrame.bCyclic <> stReq.bCyclic THEN
+	RETURN;
+END_IF
+FOR _k := 1 TO MIN(stReq.nSegCount, GVL_Motion.cMaxSeg) DO
+	IF FC_FrameFind(stFrame := stFrame, nRoadId := stReq.aSeg[_k].nRoadId) = 0 THEN
+		RETURN;
+	END_IF
+END_FOR
+FC_FrameHasRoads := TRUE;]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>

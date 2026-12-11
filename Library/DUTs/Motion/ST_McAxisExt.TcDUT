@@ -1,0 +1,16 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <DUT Name="ST_McAxisExt" Id="{41f45a05-a056-4374-83dc-dfb0bd74f6e5}">
+    <Declaration><![CDATA[TYPE ST_McAxisExt :
+STRUCT
+	/// 慢任务写
+	stCmd: ST_McCmdMailbox;
+	/// 快任务写
+	stStatus: ST_McStatus;
+	/// 快任务内部
+	stShared: ST_McShared;
+END_STRUCT
+END_TYPE
+]]></Declaration>
+  </DUT>
+</TcPlcObject>

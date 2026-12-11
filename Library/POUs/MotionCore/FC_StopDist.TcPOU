@@ -1,0 +1,26 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TcPlcObject Version="1.1.0.1" ProductVersion="3.1.4024.12">
+  <POU Name="FC_StopDist" Id="{465eef04-245a-4c86-8798-d2ff36b17e82}" SpecialFunc="None">
+    <Declaration><![CDATA[// 与 FC_BrakeVel 一致的离散停止距离：从速度 fVel 开始，下一周期起每周期减 fDec*dt
+FUNCTION FC_StopDist : LREAL
+VAR_INPUT
+	fVel: LREAL;
+	fDec: LREAL;
+	fDt: LREAL;
+END_VAR
+VAR
+	_fU: LREAL;
+	_fM: LREAL;
+END_VAR
+]]></Declaration>
+    <Implementation>
+      <ST><![CDATA[IF fVel <= 0 OR fDec <= 0 OR fDt <= 0 THEN
+	FC_StopDist := 0;
+	RETURN;
+END_IF
+_fU := fVel / (fDec * fDt);
+_fM := FC_FloorL(_fU);
+FC_StopDist := fDec * fDt * fDt * ((_fM + 1.0) * (_fU - _fM * 0.5) - _fU);]]></ST>
+    </Implementation>
+  </POU>
+</TcPlcObject>
